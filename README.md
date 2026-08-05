@@ -78,6 +78,7 @@ tmux source-file ~/.tmux.conf
 | `Prefix + M` | Open the full editor for longer notes. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
+| `Prefix + P` | Rename the current pane with a blank prompt. |
 | `Prefix + ?` | Show the key map. |
 
 The quick composer uses normal readline editing: type, press Enter to save, or

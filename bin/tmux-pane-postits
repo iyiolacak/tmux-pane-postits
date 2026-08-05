@@ -1,0 +1,829 @@
+#!/usr/bin/env python3
+
+"""Local, on-demand post-its attached to tmux panes.
+
+Nothing in this tool runs automatically. A note is resolved, read, or changed
+only when the user invokes one of its tmux key bindings.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import termios
+import textwrap
+import time
+import tty
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+DATA_ROOT = Path(
+    os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+) / "tmux-pane-notes"
+NOTES_DIR = DATA_ROOT / "notes"
+INDEX_PATH = DATA_ROOT / "index.json"
+LOCK_PATH = DATA_ROOT / "index.lock"
+COLOR_INDEX_PATH = DATA_ROOT / "colors.json"
+COLOR_LOCK_PATH = DATA_ROOT / "colors.lock"
+
+# Names explain intent in the picker; hex values match the existing tmux palette.
+PANE_COLORS = {
+    "red": ("COOKED", "if you don't look back, you're lowkey cooked", "#f7768e", "#1a1b26"),
+    "amber": ("SOON", "come back soon", "#e0af68", "#1a1b26"),
+    "violet": ("FOCUS", "main work", "#c099ff", "#1a1b26"),
+    "pink": ("CREATE", "creative / visual", "#ff9ecb", "#1a1b26"),
+    "blue": ("RESEARCH", "reference / investigation", "#7dcfff", "#1a1b26"),
+    "green": ("READY", "stable / good to go", "#9ece6a", "#1a1b26"),
+    "waiting": ("WAITING", "blocked on something else", "#737aa2", "#1a1b26"),
+    "low": ("LOW", "not important", "#565f89", "#c0caf5"),
+    "parked": ("PARKED", "do not spend attention here", "#3b4261", "#a9b1d6"),
+}
+
+PURPLE = "\033[1;38;2;192;153;255m"
+PINK = "\033[1;38;2;240;166;202m"
+AMBER = "\033[1;38;2;224;175;104m"
+TEXT = "\033[38;2;192;202;245m"
+DIM = "\033[38;2;86;95;137m"
+RESET = "\033[0m"
+
+
+class NoteError(RuntimeError):
+    """A readable failure that should be shown without a traceback."""
+
+
+@dataclass(frozen=True)
+class Pane:
+    """The small amount of stable tmux identity needed to place a post-it."""
+
+    pane_id: str
+    session_name: str
+    window_id: str
+    window_index: str
+    pane_index: str
+    title: str
+
+    @property
+    def address(self) -> str:
+        """Return the familiar tmux coordinate shown in the post-it wall."""
+        return f"{self.session_name}:{self.window_index}.{self.pane_index}"
+
+
+def run_tmux(*args: str, check: bool = True) -> str:
+    """Run tmux directly so pane names and note text never reach a shell."""
+    result = subprocess.run(
+        ["tmux", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if check and result.returncode != 0:
+        reason = result.stderr.strip() or "tmux command failed"
+        raise NoteError(reason)
+    return result.stdout.rstrip("\n")
+
+
+def pane_details(target: str) -> Pane:
+    """Read pane metadata in separate calls so unusual titles stay harmless."""
+    value = lambda field: run_tmux(
+        "display-message", "-p", "-t", target, f"#{{{field}}}"
+    )
+    pane = Pane(
+        pane_id=value("pane_id"),
+        session_name=value("session_name"),
+        window_id=value("window_id"),
+        window_index=value("window_index"),
+        pane_index=value("pane_index"),
+        title=value("pane_title"),
+    )
+    if (
+        not pane.pane_id.startswith("%")
+        or not pane.session_name
+        or not pane.window_id.startswith("@")
+        or not pane.window_index
+        or not pane.pane_index
+    ):
+        raise NoteError("Could not resolve the focused tmux pane; nothing was saved.")
+    return pane
+
+
+def focused_target() -> str:
+    """Ask tmux for the source pane associated with this popup process."""
+    target = run_tmux("display-message", "-p", "#{pane_id}")
+    if not target.startswith("%"):
+        raise NoteError("The focused pane was not captured; nothing was saved.")
+    return target
+
+
+def ensure_storage() -> None:
+    """Create private local storage without adding a project dependency."""
+    NOTES_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    DATA_ROOT.chmod(0o700)
+    NOTES_DIR.chmod(0o700)
+
+
+def load_index() -> dict[str, dict[str, Any]]:
+    """Load the note placement index and refuse to overwrite corrupt data."""
+    if not INDEX_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise NoteError(f"Cannot read {INDEX_PATH}: {error}") from error
+    notes = payload.get("notes")
+    if not isinstance(notes, dict):
+        raise NoteError(f"Invalid post-it index: {INDEX_PATH}")
+    return notes
+
+
+def save_index(notes: dict[str, dict[str, Any]]) -> None:
+    """Replace the index atomically so an interrupted save cannot truncate it."""
+    ensure_storage()
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="index.", suffix=".json", dir=DATA_ROOT
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+            json.dump({"version": 1, "notes": notes}, temporary, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.chmod(temporary_name, 0o600)
+        os.replace(temporary_name, INDEX_PATH)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def load_color_index() -> dict[str, dict[str, Any]]:
+    """Load durable pane colors kept separately from optional note content."""
+    if not COLOR_INDEX_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(COLOR_INDEX_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise NoteError(f"Cannot read {COLOR_INDEX_PATH}: {error}") from error
+    colors = payload.get("colors")
+    if not isinstance(colors, dict):
+        raise NoteError(f"Invalid pane color index: {COLOR_INDEX_PATH}")
+    return colors
+
+
+def save_color_index(colors: dict[str, dict[str, Any]]) -> None:
+    """Atomically save the small local pane-color map."""
+    ensure_storage()
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="colors.", suffix=".json", dir=DATA_ROOT
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+            json.dump({"version": 1, "colors": colors}, temporary, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.chmod(temporary_name, 0o600)
+        os.replace(temporary_name, COLOR_INDEX_PATH)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def note_path(note_id: str) -> Path:
+    """Resolve a generated ID to its private Markdown file."""
+    if not note_id or any(character not in "0123456789abcdef-" for character in note_id):
+        raise NoteError("Invalid post-it identifier")
+    return NOTES_DIR / f"{note_id}.md"
+
+
+def set_live_note_id(pane: Pane, note_id: str | None) -> None:
+    """Set the tiny live indicator; this is never an automatic refresh."""
+    if note_id:
+        run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_note_id", note_id)
+    else:
+        run_tmux(
+            "set-option", "-pu", "-t", pane.pane_id, "@pane_note_id", check=False
+        )
+    run_tmux("refresh-client", "-S", check=False)
+
+
+def set_live_color(pane: Pane, color_key: str | None) -> None:
+    """Apply or clear a color on one live pane without touching its title."""
+    if color_key:
+        color_name, _meaning, color_hex, foreground = PANE_COLORS[color_key]
+        run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_color", color_hex)
+        run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_color_name", color_name)
+        run_tmux(
+            "set-option",
+            "-p",
+            "-t",
+            pane.pane_id,
+            "@pane_color_foreground",
+            foreground,
+        )
+    else:
+        run_tmux("set-option", "-pu", "-t", pane.pane_id, "@pane_color", check=False)
+        run_tmux(
+            "set-option", "-pu", "-t", pane.pane_id, "@pane_color_name", check=False
+        )
+        run_tmux(
+            "set-option",
+            "-pu",
+            "-t",
+            pane.pane_id,
+            "@pane_color_foreground",
+            check=False,
+        )
+    run_tmux("refresh-client", "-S", check=False)
+
+
+def resolve_color(pane: Pane, attach: bool = True) -> str | None:
+    """Recover a color only from this live pane or its exact restored slot."""
+    live_hex = run_tmux(
+        "show-option", "-pqv", "-t", pane.pane_id, "@pane_color", check=False
+    )
+    for color_key, (_name, _meaning, color_hex, _foreground) in PANE_COLORS.items():
+        if live_hex == color_hex:
+            return color_key
+
+    colors = load_color_index()
+    matches = [
+        (record_id, metadata)
+        for record_id, metadata in colors.items()
+        if metadata.get("session_name") == pane.session_name
+        and str(metadata.get("window_index")) == pane.window_index
+        and str(metadata.get("pane_index")) == pane.pane_index
+        and metadata.get("color") in PANE_COLORS
+    ]
+    if matches:
+        _record_id, metadata = max(
+            matches, key=lambda item: item[1].get("updated_at", 0)
+        )
+        color_key = str(metadata["color"])
+        if attach:
+            set_live_color(pane, color_key)
+        return color_key
+
+    if attach:
+        set_live_color(pane, None)
+    return None
+
+
+def choose_color(target: str, color_key: str | None) -> None:
+    """Persist one explicit color choice against this pane's restored position."""
+    pane = pane_details(target)
+    if color_key is not None and color_key not in PANE_COLORS:
+        raise NoteError(f"Unknown pane color: {color_key}")
+    ensure_storage()
+    with COLOR_LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        colors = load_color_index()
+        colors = {
+            record_id: metadata
+            for record_id, metadata in colors.items()
+            if not (
+                metadata.get("session_name") == pane.session_name
+                and str(metadata.get("window_index")) == pane.window_index
+                and str(metadata.get("pane_index")) == pane.pane_index
+            )
+        }
+        if color_key:
+            colors[str(uuid.uuid4())] = {
+                "session_name": pane.session_name,
+                "window_index": pane.window_index,
+                "pane_index": pane.pane_index,
+                "pane_title": pane.title,
+                "color": color_key,
+                "updated_at": time.time(),
+            }
+        save_color_index(colors)
+    set_live_color(pane, color_key)
+    if color_key:
+        color_name = PANE_COLORS[color_key][0]
+        run_tmux("display-message", f"Pane color · {color_name}", check=False)
+    else:
+        run_tmux("display-message", "Pane color cleared", check=False)
+
+
+def ansi_from_hex(color_hex: str) -> str:
+    """Convert the trusted palette to a true-color terminal escape."""
+    red, green, blue = (
+        int(color_hex[index : index + 2], 16) for index in (1, 3, 5)
+    )
+    return f"\033[1;38;2;{red};{green};{blue}m"
+
+
+def color_picker(target: str) -> None:
+    """Open a small keyboard-first palette for the selected pane."""
+    if not shutil.which("fzf"):
+        raise NoteError("The pane color picker needs fzf, but fzf is not installed.")
+    lines = []
+    for color_key, (name, meaning, color_hex, _foreground) in PANE_COLORS.items():
+        color = ansi_from_hex(color_hex)
+        lines.append(f"{color}●  {name:<7}{RESET}\t{meaning}\t{color_key}")
+    lines.append(f"{DIM}○  CLEAR{RESET}\tuse the default pane color\tclear")
+    result = subprocess.run(
+        [
+            "fzf",
+            "--ansi",
+            "--reverse",
+            "--no-multi",
+            "--delimiter=\t",
+            "--with-nth=1,2",
+            "--prompt=Color › ",
+            "--pointer=●",
+            "--header=enter apply · esc keep current",
+        ],
+        input="\n".join(lines) + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) != 3:
+        raise NoteError("Could not read the selected pane color.")
+    selected = fields[2]
+    choose_color(target, None if selected == "clear" else selected)
+
+
+def usable_note(notes: dict[str, dict[str, Any]], note_id: str) -> bool:
+    """Confirm that an index entry still has non-empty note content."""
+    try:
+        return note_id in notes and note_path(note_id).stat().st_size > 0
+    except (FileNotFoundError, NoteError):
+        return False
+
+
+def resolve_note(pane: Pane, attach: bool = True) -> str | None:
+    """Find a pane's note after normal use or a tmux-resurrect restart.
+
+    The live tmux option follows a pane while it is moved. After a full restart,
+    only the restored session/window/pane coordinate is authoritative. Pane
+    titles are intentionally never matched because many panes share a title.
+    """
+    ensure_storage()
+    notes = load_index()
+    live_id = run_tmux(
+        "show-option", "-pqv", "-t", pane.pane_id, "@pane_note_id", check=False
+    )
+    if usable_note(notes, live_id):
+        return live_id
+
+    matches = [
+        note_id
+        for note_id, metadata in notes.items()
+        if metadata.get("session_name") == pane.session_name
+        and str(metadata.get("window_index")) == pane.window_index
+        and str(metadata.get("pane_index")) == pane.pane_index
+        and usable_note(notes, note_id)
+    ]
+    if matches:
+        note_id = max(matches, key=lambda item: notes[item].get("updated_at", 0))
+        if attach:
+            set_live_note_id(pane, note_id)
+        return note_id
+
+    if attach:
+        set_live_note_id(pane, None)
+    return None
+
+
+def editor_command() -> list[str]:
+    """Pick one installed terminal editor without interpreting shell syntax."""
+    requested = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+    if requested:
+        requested_parts = shlex.split(requested)
+        if requested_parts and shutil.which(requested_parts[0]):
+            return requested_parts
+    for candidate in ("nvim", "vim", "nano", "vi"):
+        if shutil.which(candidate):
+            return [candidate]
+    raise NoteError("No terminal editor found. Set EDITOR or VISUAL first.")
+
+
+def clean_preview(content: str, limit: int = 88) -> str:
+    """Make one quiet, searchable wall line from a multi-line post-it."""
+    for raw_line in content.splitlines():
+        line = " ".join(raw_line.lstrip("#- *>").split())
+        if line:
+            return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+    return "(empty)"
+
+
+def updated_label(epoch: float) -> str:
+    """Format a compact local timestamp for the post-it wall."""
+    updated = datetime.fromtimestamp(epoch)
+    now = datetime.now()
+    if updated.date() == now.date():
+        return updated.strftime("today %H:%M")
+    if updated.year == now.year:
+        return updated.strftime("%b %-d")
+    return updated.strftime("%b %-d %Y")
+
+
+def edit_note(target: str) -> None:
+    """Open a pane's post-it and save or remove it only after editor success."""
+    pane = pane_details(target)
+    resolve_color(pane)
+    existing_id = resolve_note(pane)
+    ensure_storage()
+
+    descriptor, draft_name = tempfile.mkstemp(
+        prefix="post-it.", suffix=".md", dir=DATA_ROOT
+    )
+    os.close(descriptor)
+    draft_path = Path(draft_name)
+    try:
+        if existing_id:
+            shutil.copyfile(note_path(existing_id), draft_path)
+        result = subprocess.run([*editor_command(), str(draft_path)], check=False)
+        if result.returncode != 0:
+            raise NoteError("Editor closed with an error; the old post-it was kept.")
+
+        content = draft_path.read_text(encoding="utf-8")
+        with LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            notes = load_index()
+
+            if not content.strip():
+                if existing_id:
+                    notes.pop(existing_id, None)
+                    archive_note_file(existing_id)
+                    save_index(notes)
+                set_live_note_id(pane, None)
+                message = "Post-it removed" if existing_id else "No post-it saved"
+                run_tmux("display-message", message, check=False)
+                return
+
+            note_id = existing_id or str(uuid.uuid4())
+            destination = note_path(note_id)
+            os.replace(draft_path, destination)
+            destination.chmod(0o600)
+            notes[note_id] = {
+                "session_name": pane.session_name,
+                "window_index": pane.window_index,
+                "pane_index": pane.pane_index,
+                "pane_title": pane.title,
+                "updated_at": time.time(),
+            }
+            save_index(notes)
+            set_live_note_id(pane, note_id)
+            run_tmux("display-message", "Post-it saved · Prefix + m to peek", check=False)
+    finally:
+        try:
+            draft_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def archive_note_file(note_id: str) -> None:
+    """Move a removed post-it to a recoverable local archive."""
+    source = note_path(note_id)
+    if not source.exists():
+        return
+    deleted_dir = DATA_ROOT / "deleted"
+    deleted_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    destination = deleted_dir / f"{int(time.time())}-{note_id}.md"
+    os.replace(source, destination)
+    destination.chmod(0o600)
+
+
+def delete_note(pane: Pane, note_id: str) -> None:
+    """Remove a note from the pane while retaining a recovery copy."""
+    ensure_storage()
+    with LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        notes = load_index()
+        notes.pop(note_id, None)
+        archive_note_file(note_id)
+        save_index(notes)
+    set_live_note_id(pane, None)
+    run_tmux("display-message", "Post-it removed · recovery copy kept", check=False)
+
+
+def view_note(target: str) -> None:
+    """Print the current note for a read-only popup."""
+    pane = pane_details(target)
+    resolve_color(pane)
+    note_id = resolve_note(pane)
+    print(f"{AMBER}  POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}")
+    print(f"{DIM}  {pane.address} · Prefix + M edits · save an empty file to remove{RESET}\n")
+    if not note_id:
+        print(f"{TEXT}  No post-it here yet.{RESET}")
+        print(f"{DIM}  Press Prefix + M when you want to leave one.{RESET}")
+        return
+    try:
+        content = note_path(note_id).read_text(encoding="utf-8")
+    except OSError as error:
+        raise NoteError(f"Cannot read this post-it: {error}") from error
+    print(content.rstrip())
+
+
+def wrapped_note_lines(content: str, width: int) -> list[str]:
+    """Wrap note text to the popup while preserving intentional blank lines."""
+    result: list[str] = []
+    wrap_width = max(24, width - 6)
+    for line in content.expandtabs(2).splitlines():
+        if not line:
+            result.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        prefix = line[:indent]
+        wrapped = textwrap.wrap(
+            line.strip(),
+            width=max(20, wrap_width - indent),
+            replace_whitespace=False,
+            drop_whitespace=True,
+            break_long_words=False,
+            break_on_hyphens=False,
+        ) or [""]
+        result.extend(prefix + part for part in wrapped)
+    return result or [""]
+
+
+def read_key() -> str:
+    """Read one interaction key without requiring Enter."""
+    descriptor = sys.stdin.fileno()
+    previous = termios.tcgetattr(descriptor)
+    try:
+        tty.setraw(descriptor)
+        first = os.read(descriptor, 1)
+        if first == b"\x1b":
+            # Arrow keys arrive as short escape sequences; Esc alone times out.
+            import select
+
+            sequence = first
+            while len(sequence) < 3:
+                ready, _write, _error = select.select([descriptor], [], [], 0.03)
+                if not ready:
+                    break
+                sequence += os.read(descriptor, 1)
+            return sequence.decode("utf-8", errors="ignore")
+        return first.decode("utf-8", errors="ignore")
+    finally:
+        termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
+
+
+def render_note_overlay(pane: Pane, content: str, offset: int, prompt: str = "") -> int:
+    """Draw a clean post-it surface with one compact action strip."""
+    terminal = shutil.get_terminal_size(fallback=(96, 26))
+    lines = wrapped_note_lines(content, terminal.columns)
+    body_height = max(4, terminal.lines - 5)
+    maximum_offset = max(0, len(lines) - body_height)
+    offset = max(0, min(offset, maximum_offset))
+    visible = lines[offset : offset + body_height]
+
+    sys.stdout.write("\033[2J\033[H")
+    sys.stdout.write(f"{AMBER}  POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}\n")
+    sys.stdout.write(f"{DIM}  {pane.address}{RESET}\n\n")
+    for line in visible:
+        sys.stdout.write(f"{TEXT}  {line}{RESET}\n")
+
+    scroll_hint = "  j/k scroll" if maximum_offset else ""
+    footer = prompt or f"e edit   c color   d remove   q close{scroll_hint}"
+    sys.stdout.write(f"\033[{terminal.lines};1H{DIM}  {footer}{RESET}\033[K")
+    sys.stdout.flush()
+    return offset
+
+
+def open_note(target: str) -> None:
+    """Create immediately when empty; otherwise open the clean action overlay."""
+    pane = pane_details(target)
+    resolve_color(pane)
+    note_id = resolve_note(pane)
+    if not note_id:
+        edit_note(target)
+        return
+
+    offset = 0
+    while True:
+        try:
+            content = note_path(note_id).read_text(encoding="utf-8")
+        except OSError as error:
+            raise NoteError(f"Cannot read this post-it: {error}") from error
+        offset = render_note_overlay(pane, content, offset)
+        key = read_key()
+        if key in {"q", "Q", "\x1b"}:
+            return
+        if key in {"j", "\x1b[B"}:
+            offset += 1
+            continue
+        if key in {"k", "\x1b[A"}:
+            offset -= 1
+            continue
+        if key in {"e", "E"}:
+            edit_note(target)
+            replacement_id = resolve_note(pane)
+            if not replacement_id:
+                return
+            note_id = replacement_id
+            offset = 0
+            continue
+        if key in {"c", "C"}:
+            color_picker(target)
+            continue
+        if key in {"d", "D"}:
+            render_note_overlay(pane, content, offset, "Remove this post-it?  y yes · any key keep")
+            if read_key().lower() == "y":
+                delete_note(pane, note_id)
+                return
+
+
+def preview_note(note_id: str) -> None:
+    """Render a wall preview with bat when available and plain text otherwise."""
+    path = note_path(note_id)
+    if not path.is_file():
+        raise NoteError("This post-it no longer exists.")
+    if shutil.which("bat"):
+        subprocess.run(
+            [
+                "bat",
+                "--color=always",
+                "--style=plain",
+                "--language=markdown",
+                str(path),
+            ],
+            check=False,
+        )
+        return
+    sys.stdout.write(path.read_text(encoding="utf-8"))
+
+
+def active_post_its() -> list[tuple[Pane, str, dict[str, Any]]]:
+    """Resolve notes for live panes only when the user opens the wall."""
+    pane_ids = run_tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+    notes = load_index()
+    active: list[tuple[Pane, str, dict[str, Any]]] = []
+    for pane_id in pane_ids:
+        try:
+            pane = pane_details(pane_id)
+            resolve_color(pane)
+            note_id = resolve_note(pane)
+        except NoteError:
+            continue
+        if note_id and note_id in notes:
+            active.append((pane, note_id, notes[note_id]))
+    return active
+
+
+def hydrate_pane(target: str) -> None:
+    """Reattach only metadata belonging to this exact pane; print nothing."""
+    pane = pane_details(target)
+    resolve_color(pane)
+    resolve_note(pane)
+
+
+def jump_to_pane(target: str) -> None:
+    """Close the lookup loop by taking the client directly to its pane."""
+    pane = pane_details(target)
+    current_session = run_tmux("display-message", "-p", "#{session_name}")
+    if current_session != pane.session_name:
+        run_tmux("switch-client", "-t", pane.session_name)
+    run_tmux("select-window", "-t", pane.window_id)
+    run_tmux("select-pane", "-t", pane.pane_id)
+
+
+def post_it_wall() -> None:
+    """Search active pane notes, preview them, edit them, or jump to their pane."""
+    if not shutil.which("fzf"):
+        raise NoteError("The post-it wall needs fzf, but fzf is not installed.")
+
+    script = str(Path(__file__).resolve())
+    while True:
+        entries = active_post_its()
+        if not entries:
+            print(f"{AMBER}  NO POST-ITS YET{RESET}\n")
+            print(f"{TEXT}  Close this popup, then press Prefix + M on any pane.{RESET}")
+            input(f"\n{DIM}  Press Enter to close.{RESET}")
+            return
+
+        lines: list[str] = []
+        for pane, note_id, metadata in entries:
+            content = note_path(note_id).read_text(encoding="utf-8")
+            title = pane.title or "untitled pane"
+            location = f"{pane.address} · {title}"
+            updated = updated_label(float(metadata.get("updated_at", 0)))
+            lines.append(
+                "\t".join(
+                    [pane.pane_id, location, clean_preview(content), updated, note_id]
+                )
+            )
+
+        result = subprocess.run(
+            [
+                "fzf",
+                "--ansi",
+                "--reverse",
+                "--no-multi",
+                "--delimiter=\t",
+                "--with-nth=2,3,4",
+                "--prompt=Post-its › ",
+                "--pointer=●",
+                "--marker=●",
+                "--header=enter jump · ctrl-e edit · esc close",
+                "--expect=enter,ctrl-e",
+                "--preview",
+                f"{script} preview {{5}}",
+                "--preview-window=down,60%,wrap,border-top",
+            ],
+            input="\n".join(lines) + "\n",
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return
+        output_lines = result.stdout.rstrip("\n").splitlines()
+        if len(output_lines) < 2:
+            return
+        key, selected = output_lines[0], output_lines[1]
+        fields = selected.split("\t")
+        if len(fields) < 5:
+            raise NoteError("Could not read the selected post-it.")
+        target = fields[0]
+        if key == "ctrl-e":
+            edit_note(target)
+            continue
+        jump_to_pane(target)
+        return
+
+
+def show_help() -> None:
+    """Keep the whole interaction model visible in one small reference."""
+    print(f"{PURPLE}  TMUX POST-ITS{RESET}")
+    print(f"{DIM}  Prefix is Ctrl+A. Press and release it, then press the key.{RESET}")
+    print()
+    print(f"{PINK}  Prefix + m{RESET}   {TEXT}Peek at this pane's post-it{RESET}")
+    print(f"{PINK}  Prefix + M{RESET}   {TEXT}Write or edit this pane's post-it{RESET}")
+    print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search the post-it wall and jump to a pane{RESET}")
+    print(f"{PINK}  Prefix + C{RESET}   {TEXT}Flag this pane: COOKED, FOCUS, LOW, PARKED…{RESET}")
+    print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename this pane locally{RESET}")
+    print()
+    print(f"{DIM}  In the wall: Enter jumps · Ctrl+E edits · Esc closes.{RESET}")
+    print(f"{DIM}  To remove a post-it, clear its editor buffer and save.{RESET}")
+    print(f"{DIM}  The amber dot beside a pane title means it has a post-it.{RESET}")
+    print()
+    print(f"{PURPLE}  EVERYDAY TMUX{RESET}")
+    print(f"{PINK}  Prefix + | / -{RESET}  {TEXT}Split right / down{RESET}")
+    print(f"{PINK}  Prefix + h j k l{RESET}{TEXT}Move between panes{RESET}")
+    print(f"{PINK}  Prefix + H J K L{RESET}{TEXT}Resize the current pane{RESET}")
+    print(f"{PINK}  Prefix + z{RESET}      {TEXT}Toggle pane zoom{RESET}")
+    print(f"{PINK}  Prefix + ,{RESET}      {TEXT}Rename the current window{RESET}")
+    print(f"{PINK}  Prefix + r{RESET}      {TEXT}Reload tmux configuration{RESET}")
+    print()
+    print(f"{DIM}  Notes are local files. No hooks, AI calls, or background refreshes.{RESET}")
+    if sys.stdin.isatty():
+        print(f"\n{DIM}  Press any key to close.{RESET}")
+        read_key()
+
+
+def main() -> int:
+    """Dispatch one explicit post-it action."""
+    if len(sys.argv) < 2:
+        raise NoteError(
+            "Usage: tmux-pane-note open|view|edit|wall|color-picker|color|preview|help [target]"
+        )
+    action = sys.argv[1]
+    if action == "open" and len(sys.argv) in {2, 3}:
+        open_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
+    elif action == "view" and len(sys.argv) == 3:
+        view_note(sys.argv[2])
+    elif action == "edit" and len(sys.argv) in {2, 3}:
+        edit_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
+    elif action == "wall" and len(sys.argv) == 2:
+        post_it_wall()
+    elif action == "color-picker" and len(sys.argv) in {2, 3}:
+        color_picker(sys.argv[2] if len(sys.argv) == 3 else focused_target())
+    elif action == "color" and len(sys.argv) == 4:
+        choose_color(sys.argv[2], None if sys.argv[3] == "clear" else sys.argv[3])
+    elif action == "hydrate" and len(sys.argv) == 3:
+        hydrate_pane(sys.argv[2])
+    elif action == "preview" and len(sys.argv) == 3:
+        preview_note(sys.argv[2])
+    elif action == "help" and len(sys.argv) == 2:
+        show_help()
+    else:
+        raise NoteError("Invalid post-it action or pane target.")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (NoteError, OSError) as error:
+        print(f"tmux post-it: {error}", file=sys.stderr)
+        raise SystemExit(1)

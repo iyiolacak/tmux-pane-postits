@@ -8,6 +8,28 @@ thread without rereading the whole terminal.
 
 No hooks. No background refreshes. No AI calls. No transcript scraping.
 
+> This is a small personal terminal QoL project, shared as-is. It is not an
+> official tmux feature or supported product. Use it at your own risk; the
+> author accepts no responsibility for lost notes, broken configuration, or
+> anything that happens after installation. Read the scripts before running
+> them and keep your own backups.
+
+## What it looks like
+
+The note overlay stays attached to the focused pane and keeps the pane itself
+quiet:
+
+![Focused pane post-it overlay](assets/post-it-overlay.png)
+
+Color coding is an explicit attention system, including negative states such
+as `LOW` and `PARKED`:
+
+![Pane color picker](assets/color-picker.png)
+
+The selected state becomes a high-contrast ribbon directly on the pane border:
+
+![COOKED pane ribbon](assets/pane-ribbon.png)
+
 ## Install
 
 Requirements: tmux 3.3+, Python 3, and `fzf` for the wall and color picker.

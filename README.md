@@ -1,12 +1,28 @@
-# tmux Pane Post-its
+# tmux Pane Post-its for Codex CLI
 
-Tiny local notes and loud pane priority flags for tmux.
+The tiny missing memory layer for people running Codex CLI across many tmux
+panes.
 
-You keep your own pane titles. A post-it belongs to one focused pane, stays
-quiet until you ask for it, and gives you a fast way back into a long-running
-thread without rereading the whole terminal.
+## The Codex CLI pain point
 
-No hooks. No background refreshes. No AI calls. No transcript scraping.
+Codex CLI users do not usually lose a thread because tmux lost the pane. They
+lose it because every pane contains a huge conversation.
+
+You come back after a break and have to read giant blocks of terminal text just
+to answer: **which thread was mine, what had I already decided, and what was I
+supposed to do next?**
+
+Automatic Codex thread titles do not solve that. They add noise to a surface
+where you already name your own panes. A pane title tells you which workspace
+you opened; it does not tell Future You the one sentence that gets you moving
+again. If you do not look back, you are lowkey cooked.
+
+Pane Post-its solve that narrow problem. Press one key, leave a short note on
+the focused Codex pane, and keep the note invisible until you need it. The note
+belongs to that pane—not to every pane with the same `muzluk` or `codex` title.
+
+No AI naming hook is involved. No transcript is parsed. No background process
+tries to summarize your conversations while you work.
 
 > This is a small personal terminal QoL project, shared as-is. It is not an
 > official tmux feature or supported product. Use it at your own risk; the

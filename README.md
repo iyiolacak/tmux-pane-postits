@@ -58,15 +58,20 @@ tmux source-file ~/.tmux.conf
 
 | Key | What it does |
 | --- | --- |
-| `Prefix + m` | Open this pane's post-it. If it has none, write one immediately. |
-| `Prefix + M` | Edit this pane's post-it directly. |
+| `Prefix + m` | Quick-compose a one-line post-it, or browse the existing one. |
+| `Prefix + M` | Open the full editor for longer notes. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
 | `Prefix + ?` | Show the key map. |
 
-Inside an open post-it: `e` edits, `c` changes color, `d` removes it with a
-confirmation, and `q` closes. Removed notes are retained in the local recovery
-folder rather than being destroyed.
+The quick composer uses normal readline editing: type, press Enter to save, or
+press Ctrl+C to cancel. No Nano or Vim commands are involved in the common
+path. Inside an existing post-it: `e` opens the full editor, `c` changes color,
+`d` removes it with a confirmation, and `q` closes. Removed notes are retained
+in the local recovery folder rather than being destroyed.
+
+For long notes, `M` uses your `$VISUAL` or `$EDITOR` choice. Set `VISUAL=nvim`
+if you prefer it over Nano.
 
 ## Pane flags
 

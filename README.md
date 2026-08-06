@@ -119,21 +119,21 @@ tmux source-file ~/.tmux.conf
 
 | Key | What it does |
 | --- | --- |
-| `Prefix + m` | Quick-compose a one-line post-it, or browse the existing one. |
-| `Prefix + M` | Open the full editor for longer notes. |
+| `Prefix + m` | Create a post-it, or browse the existing one. |
+| `Prefix + M` | Open the built-in multiline editor directly. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
 | `Prefix + P` | Open a blank, safe prompt for an explicit visible pane label. |
 | `Prefix + ?` | Show the key map. |
 
-The quick composer uses normal readline editing: type, press Enter to save, or
-press Ctrl+C to cancel. No Nano or Vim commands are involved in the common
-path. Inside an existing post-it: `e` opens the full editor, `c` changes color,
-`d` removes it with a confirmation, and `q` closes. Removed notes are retained
-in the local recovery folder rather than being destroyed.
+The built-in editor behaves like a small native terminal text field: arrows,
+Home/End, Backspace, Delete, Ctrl+A/E, Ctrl+K/U/W, and soft wrapping all work.
+Enter creates a real line break; Ctrl+S saves; Esc or Ctrl+C closes without
+saving. Saving an empty existing note removes it while retaining a local
+recovery copy.
 
-For long notes, `M` uses your `$VISUAL` or `$EDITOR` choice. Set `VISUAL=nvim`
-if you prefer it over Nano.
+Inside an existing post-it: `e` edits, `c` changes color, `d` removes with a
+confirmation, and `q`, Esc, or Ctrl+C closes.
 
 ## Pane flags
 

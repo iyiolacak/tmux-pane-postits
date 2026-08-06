@@ -8,10 +8,10 @@ only when the user invokes one of its tmux key bindings.
 
 from __future__ import annotations
 
+import curses
 import fcntl
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
@@ -55,6 +55,274 @@ AMBER = "\033[1;38;2;224;175;104m"
 TEXT = "\033[38;2;192;202;245m"
 DIM = "\033[38;2;86;95;137m"
 RESET = "\033[0m"
+
+
+def editor_visual_rows(lines: list[str], width: int) -> list[tuple[int, int, str]]:
+    """Soft-wrap logical lines while retaining their editable coordinates."""
+    rows: list[tuple[int, int, str]] = []
+    width = max(1, width)
+    for line_index, line in enumerate(lines):
+        if not line:
+            rows.append((line_index, 0, ""))
+            continue
+        for start in range(0, len(line), width):
+            rows.append((line_index, start, line[start : start + width]))
+        # Give a cursor at the exact wrap boundary a visible row of its own.
+        if len(line) % width == 0:
+            rows.append((line_index, len(line), ""))
+    return rows
+
+
+def edit_text(
+    initial: str,
+    title: str,
+    description: str,
+    multiline: bool,
+) -> str | None:
+    """Provide a dependency-free terminal editor with familiar key behavior."""
+    initial_lines = initial.split("\n") if multiline else [initial.replace("\n", " ")]
+    if multiline and initial_lines and initial_lines[-1] == "" and initial.endswith("\n"):
+        initial_lines.pop()
+    lines = initial_lines or [""]
+    cursor_line = len(lines) - 1
+    cursor_column = len(lines[cursor_line])
+    scroll = 0
+
+    def run(stdscr: Any) -> str | None:
+        """Run the editor and always let curses restore the terminal on exit."""
+        nonlocal cursor_line, cursor_column, scroll
+        stdscr.keypad(True)
+        # Raw mode delivers Ctrl+S and Ctrl+C to us instead of terminal flow
+        # control or a signal; curses.wrapper restores the original mode.
+        curses.raw()
+        curses.noecho()
+        try:
+            curses.curs_set(1)
+        except curses.error:
+            pass
+        try:
+            curses.use_default_colors()
+            curses.init_pair(1, 224, -1)
+            curses.init_pair(2, 213, -1)
+            curses.init_pair(3, 103, -1)
+        except curses.error:
+            pass
+
+        while True:
+            height, width = stdscr.getmaxyx()
+            body_width = max(8, width - 6)
+            body_top = 4
+            body_height = max(1, height - 6)
+            visual = editor_visual_rows(lines, body_width)
+
+            cursor_visual = 0
+            for index, (line_index, start, text) in enumerate(visual):
+                if line_index != cursor_line:
+                    continue
+                end = start + len(text)
+                if start <= cursor_column <= end:
+                    cursor_visual = index
+                    if cursor_column == end and text and (
+                        end < len(lines[line_index])
+                        or len(lines[line_index]) % body_width == 0
+                    ):
+                        continue
+                    break
+
+            if cursor_visual < scroll:
+                scroll = cursor_visual
+            elif cursor_visual >= scroll + body_height:
+                scroll = cursor_visual - body_height + 1
+            scroll = max(0, min(scroll, max(0, len(visual) - body_height)))
+
+            stdscr.erase()
+            title_attr = curses.color_pair(1) | curses.A_BOLD
+            hint_attr = curses.color_pair(3)
+            text_attr = curses.color_pair(2)
+            try:
+                stdscr.addnstr(0, 2, title, max(1, width - 4), title_attr)
+                stdscr.addnstr(1, 2, description, max(1, width - 4), hint_attr)
+                stdscr.addnstr(2, 2, "─" * max(1, width - 4), max(1, width - 4), hint_attr)
+
+                empty_editor = not any(lines)
+                for screen_row, (line_index, _start, text) in enumerate(
+                    visual[scroll : scroll + body_height], start=body_top
+                ):
+                    gutter_attr = title_attr if line_index == cursor_line else hint_attr
+                    stdscr.addnstr(screen_row, 1, "│", 1, gutter_attr)
+                    visible_text = text
+                    visible_attr = text_attr
+                    if empty_editor and screen_row == body_top:
+                        visible_text = (
+                            "Write the one thing Future You needs…"
+                            if multiline
+                            else "Type a pane name…"
+                        )
+                        visible_attr = hint_attr
+                    stdscr.addnstr(screen_row, 3, visible_text, body_width, visible_attr)
+
+                footer_row = height - 1
+                footer_column = 2
+                primary = "^S SAVE" if multiline else "ENTER SAVE"
+                stdscr.addnstr(footer_row, footer_column, primary, len(primary), title_attr)
+                footer_column += len(primary) + 3
+                secondary = "ENTER NEW LINE" if multiline else "ARROWS MOVE"
+                stdscr.addnstr(
+                    footer_row,
+                    footer_column,
+                    secondary,
+                    max(0, min(len(secondary), width - footer_column - 1)),
+                    hint_attr,
+                )
+                footer_column += len(secondary) + 3
+                close_hint = "ESC/^C CLOSE"
+                if footer_column < width - 1:
+                    stdscr.addnstr(
+                        footer_row,
+                        footer_column,
+                        close_hint,
+                        max(0, min(len(close_hint), width - footer_column - 1)),
+                        hint_attr,
+                    )
+
+                _line_index, segment_start, _text = visual[cursor_visual]
+                screen_cursor_row = body_top + cursor_visual - scroll
+                screen_cursor_column = 3 + cursor_column - segment_start
+                stdscr.move(
+                    max(body_top, min(height - 2, screen_cursor_row)),
+                    max(0, min(width - 1, screen_cursor_column)),
+                )
+            except curses.error:
+                pass
+            stdscr.refresh()
+
+            try:
+                key = stdscr.get_wch()
+            except KeyboardInterrupt:
+                return None
+            key_name = ""
+            if isinstance(key, int):
+                try:
+                    key_name = curses.keyname(key).decode("ascii", errors="ignore")
+                except curses.error:
+                    key_name = ""
+
+            if key in ("\x1b", "\x03"):
+                return None
+            if key == "\x13":
+                if multiline:
+                    return "\n".join(lines).rstrip("\n") + ("\n" if any(lines) else "")
+                continue
+            if key in ("\n", "\r", curses.KEY_ENTER):
+                if not multiline:
+                    return lines[0]
+                current = lines[cursor_line]
+                lines[cursor_line] = current[:cursor_column]
+                lines.insert(cursor_line + 1, current[cursor_column:])
+                cursor_line += 1
+                cursor_column = 0
+                continue
+            if key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+                if cursor_column > 0:
+                    current = lines[cursor_line]
+                    lines[cursor_line] = (
+                        current[: cursor_column - 1] + current[cursor_column:]
+                    )
+                    cursor_column -= 1
+                elif multiline and cursor_line > 0:
+                    previous_length = len(lines[cursor_line - 1])
+                    lines[cursor_line - 1] += lines.pop(cursor_line)
+                    cursor_line -= 1
+                    cursor_column = previous_length
+                continue
+            if key in (curses.KEY_DC, "\x04"):
+                current = lines[cursor_line]
+                if cursor_column < len(current):
+                    lines[cursor_line] = current[:cursor_column] + current[cursor_column + 1 :]
+                elif multiline and cursor_line + 1 < len(lines):
+                    lines[cursor_line] += lines.pop(cursor_line + 1)
+                continue
+            if key in (curses.KEY_LEFT, "\x02"):
+                if cursor_column > 0:
+                    cursor_column -= 1
+                elif multiline and cursor_line > 0:
+                    cursor_line -= 1
+                    cursor_column = len(lines[cursor_line])
+                continue
+            if key_name.startswith("kLFT"):
+                current = lines[cursor_line]
+                while cursor_column > 0 and current[cursor_column - 1].isspace():
+                    cursor_column -= 1
+                while cursor_column > 0 and not current[cursor_column - 1].isspace():
+                    cursor_column -= 1
+                continue
+            if key in (curses.KEY_RIGHT, "\x06"):
+                if cursor_column < len(lines[cursor_line]):
+                    cursor_column += 1
+                elif multiline and cursor_line + 1 < len(lines):
+                    cursor_line += 1
+                    cursor_column = 0
+                continue
+            if key_name.startswith("kRIT"):
+                current = lines[cursor_line]
+                while cursor_column < len(current) and current[cursor_column].isspace():
+                    cursor_column += 1
+                while cursor_column < len(current) and not current[cursor_column].isspace():
+                    cursor_column += 1
+                continue
+            if key in (curses.KEY_UP,) or key_name.startswith("kUP"):
+                if cursor_visual > 0:
+                    _current_line, current_start, _current_text = visual[cursor_visual]
+                    target_line, target_start, target_text = visual[cursor_visual - 1]
+                    visual_column = cursor_column - current_start
+                    cursor_line = target_line
+                    cursor_column = target_start + min(visual_column, len(target_text))
+                continue
+            if key in (curses.KEY_DOWN,) or key_name.startswith("kDN"):
+                if cursor_visual + 1 < len(visual):
+                    _current_line, current_start, _current_text = visual[cursor_visual]
+                    target_line, target_start, target_text = visual[cursor_visual + 1]
+                    visual_column = cursor_column - current_start
+                    cursor_line = target_line
+                    cursor_column = target_start + min(visual_column, len(target_text))
+                continue
+            if key in (curses.KEY_HOME, "\x01"):
+                cursor_column = 0
+                continue
+            if key in (curses.KEY_END, "\x05"):
+                cursor_column = len(lines[cursor_line])
+                continue
+            if key == "\x0b":
+                lines[cursor_line] = lines[cursor_line][:cursor_column]
+                continue
+            if key == "\x15":
+                lines[cursor_line] = lines[cursor_line][cursor_column:]
+                cursor_column = 0
+                continue
+            if key == "\x17":
+                current = lines[cursor_line]
+                start = cursor_column
+                while start > 0 and current[start - 1].isspace():
+                    start -= 1
+                while start > 0 and not current[start - 1].isspace():
+                    start -= 1
+                lines[cursor_line] = current[:start] + current[cursor_column:]
+                cursor_column = start
+                continue
+            if key == "\t":
+                insertion = "  " if multiline else " "
+            elif isinstance(key, str) and key.isprintable():
+                insertion = key
+            else:
+                continue
+            current = lines[cursor_line]
+            lines[cursor_line] = current[:cursor_column] + insertion + current[cursor_column:]
+            cursor_column += len(insertion)
+
+    try:
+        return curses.wrapper(run)
+    except curses.error as error:
+        raise NoteError(f"Could not open the terminal editor: {error}") from error
 
 
 class NoteError(RuntimeError):
@@ -129,11 +397,16 @@ def focused_target() -> str:
 
 
 def rename_pane(target: str) -> None:
-    """Set a focused pane label without letting tmux reparse its spaces."""
+    """Set a focused pane label with native cursor and cancellation behavior."""
     pane = pane_details(target)
-    sys.stdout.write(f"{PURPLE}  PANE NAME{RESET}  {DIM}(empty is allowed){RESET}\n\n")
-    sys.stdout.flush()
-    label = input(f"{PINK}  > {RESET}")
+    label = edit_text(
+        "",
+        "NAME THIS PANE",
+        "Replaces the shell title in this pane ribbon. Empty hides it.",
+        multiline=False,
+    )
+    if label is None:
+        return
     run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_label", label)
     run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_label_set", "1")
     # Keep tmux's native title in sync too; the ribbon uses @pane_label as the
@@ -420,19 +693,6 @@ def resolve_note(pane: Pane, attach: bool = True) -> str | None:
     return None
 
 
-def editor_command() -> list[str]:
-    """Pick one installed terminal editor without interpreting shell syntax."""
-    requested = os.environ.get("VISUAL") or os.environ.get("EDITOR")
-    if requested:
-        requested_parts = shlex.split(requested)
-        if requested_parts and shutil.which(requested_parts[0]):
-            return requested_parts
-    for candidate in ("nvim", "vim", "nano", "vi"):
-        if shutil.which(candidate):
-            return [candidate]
-    raise NoteError("No terminal editor found. Set EDITOR or VISUAL first.")
-
-
 def clean_preview(content: str, limit: int = 88) -> str:
     """Make one quiet, searchable wall line from a multi-line post-it."""
     for raw_line in content.splitlines():
@@ -454,7 +714,7 @@ def updated_label(epoch: float) -> str:
 
 
 def persist_note_content(pane: Pane, existing_id: str | None, content: str) -> None:
-    """Save one note atomically, shared by the quick and full composers."""
+    """Save one note atomically from the built-in composer."""
     ensure_storage()
     with LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
         fcntl.flock(lock_file, fcntl.LOCK_EX)
@@ -501,30 +761,20 @@ def persist_note_content(pane: Pane, existing_id: str | None, content: str) -> N
 
 
 def edit_note(target: str) -> None:
-    """Open the optional full editor for longer notes."""
+    """Edit a note in the built-in multiline composer."""
     pane = pane_details(target)
     resolve_color(pane)
     existing_id = resolve_note(pane)
-    ensure_storage()
-
-    descriptor, draft_name = tempfile.mkstemp(
-        prefix="post-it.", suffix=".md", dir=DATA_ROOT
+    initial = note_path(existing_id).read_text(encoding="utf-8") if existing_id else ""
+    content = edit_text(
+        initial,
+        f"POST-IT · {pane.title or pane.address}",
+        "Leave Future You the exact next move.",
+        multiline=True,
     )
-    os.close(descriptor)
-    draft_path = Path(draft_name)
-    try:
-        if existing_id:
-            shutil.copyfile(note_path(existing_id), draft_path)
-        result = subprocess.run([*editor_command(), str(draft_path)], check=False)
-        if result.returncode != 0:
-            raise NoteError("Editor closed with an error; the old post-it was kept.")
-
-        persist_note_content(pane, existing_id, draft_path.read_text(encoding="utf-8"))
-    finally:
-        try:
-            draft_path.unlink()
-        except FileNotFoundError:
-            pass
+    if content is None:
+        return
+    persist_note_content(pane, existing_id, content)
 
 
 def archive_note_file(note_id: str) -> None:
@@ -540,7 +790,7 @@ def archive_note_file(note_id: str) -> None:
 
 
 def quick_note(target: str) -> None:
-    """Capture the common one-line note without dropping into Nano or Vim."""
+    """Create a note in the same built-in editor used for later changes."""
     pane = pane_details(target)
     resolve_color(pane)
     existing_id = resolve_note(pane)
@@ -548,16 +798,13 @@ def quick_note(target: str) -> None:
         open_note(target)
         return
 
-    terminal = shutil.get_terminal_size(fallback=(96, 26))
-    sys.stdout.write("\033[2J\033[H")
-    sys.stdout.write(f"{AMBER}  NEW POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}\n")
-    sys.stdout.write(f"{DIM}  {pane.address} · one line · Enter saves · Ctrl+C cancels{RESET}\n\n")
-    sys.stdout.write(f"{TEXT}  What should Future You know?{RESET}\n")
-    sys.stdout.flush()
-    try:
-        content = input(f"{PINK}  > {RESET}") + "\n"
-    except (EOFError, KeyboardInterrupt):
-        sys.stdout.write(f"\n{DIM}  Cancelled. Nothing changed.{RESET}\n")
+    content = edit_text(
+        "",
+        f"NEW POST-IT · {pane.title or pane.address}",
+        "Leave Future You the exact next move.",
+        multiline=True,
+    )
+    if content is None:
         return
     persist_note_content(pane, None, content)
 
@@ -581,7 +828,7 @@ def view_note(target: str) -> None:
     resolve_color(pane)
     note_id = resolve_note(pane)
     print(f"{AMBER}  POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}")
-    print(f"{DIM}  {pane.address} · Prefix + M edits · save an empty file to remove{RESET}\n")
+    print(f"{DIM}  {pane.address} · e edits · d removes · Esc closes{RESET}\n")
     if not note_id:
         print(f"{TEXT}  No post-it here yet.{RESET}")
         print(f"{DIM}  Press Prefix + M when you want to leave one.{RESET}")
@@ -677,7 +924,7 @@ def open_note(target: str) -> None:
             raise NoteError(f"Cannot read this post-it: {error}") from error
         offset = render_note_overlay(pane, content, offset)
         key = read_key()
-        if key in {"q", "Q", "\x1b"}:
+        if key in {"q", "Q", "\x1b", "\x03"}:
             return
         if key in {"j", "\x1b[B"}:
             offset += 1
@@ -827,14 +1074,15 @@ def show_help() -> None:
     print(f"{PURPLE}  TMUX POST-ITS{RESET}")
     print(f"{DIM}  Prefix is Ctrl+A. Press and release it, then press the key.{RESET}")
     print()
-    print(f"{PINK}  Prefix + m{RESET}   {TEXT}Quick-write, or browse this pane's post-it{RESET}")
-    print(f"{PINK}  Prefix + M{RESET}   {TEXT}Open the full editor for a longer note{RESET}")
+    print(f"{PINK}  Prefix + m{RESET}   {TEXT}Create, or browse this pane's post-it{RESET}")
+    print(f"{PINK}  Prefix + M{RESET}   {TEXT}Open the built-in multiline editor{RESET}")
     print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search the post-it wall and jump to a pane{RESET}")
     print(f"{PINK}  Prefix + C{RESET}   {TEXT}Flag this pane: COOKED, FOCUS, LOW, PARKED…{RESET}")
     print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename this pane locally{RESET}")
     print()
     print(f"{DIM}  In the wall: Enter jumps · Ctrl+E edits · Esc closes.{RESET}")
-    print(f"{DIM}  To remove a post-it, clear its editor buffer and save.{RESET}")
+    print(f"{DIM}  Editor: Enter newline · Ctrl+S save · Esc/Ctrl+C cancel.{RESET}")
+    print(f"{DIM}  Remove with d, or save an empty note; a recovery copy is kept.{RESET}")
     print(f"{DIM}  The amber dot beside a pane title means it has a post-it.{RESET}")
     print()
     print(f"{PURPLE}  EVERYDAY TMUX{RESET}")

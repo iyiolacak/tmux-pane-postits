@@ -130,7 +130,8 @@ The built-in editor behaves like a small native terminal text field. It always
 opens in edit mode with the cursor ready:
 
 - Ctrl+Left/Right or Alt+B/F jumps by word.
-- Ctrl+W or Alt+Backspace deletes the previous word.
+- Ctrl+Backspace, Ctrl+Shift+Backspace, Ctrl+W, or Alt+Backspace deletes the
+  previous word when the terminal exposes that modifier.
 - Ctrl+Delete or Alt+D deletes the next word.
 - Arrows, Home/End, Backspace, Delete, Ctrl+A/E, Ctrl+K/U, and soft wrapping
   work as expected.

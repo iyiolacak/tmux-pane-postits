@@ -1,14 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-08-06
 
 - Open `Prefix + m` directly in the built-in editor instead of a read-only
   overlay; `Prefix + M` remains an alias.
 - Added soft-wrapped multiline editing with safe save and cancel behavior.
 - Added Ctrl/Alt word navigation, backward-word deletion, forward-word
   deletion, punctuation-aware boundaries, and cross-line behavior.
+- Added legacy and extended-terminal handling for Ctrl+Backspace and
+  Ctrl+Shift+Backspace word deletion.
 - Added native pane-name editing so terminal escape sequences never become
   label text.
+- Reduced the terminal Esc disambiguation window so closing feels immediate
+  without sacrificing Alt-based word controls.
 
 ## 0.1.1 — 2026-08-05
 

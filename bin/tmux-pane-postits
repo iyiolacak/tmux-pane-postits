@@ -176,6 +176,13 @@ def edit_text(
         # control or a signal; curses.wrapper restores the original mode.
         curses.raw()
         curses.noecho()
+        # Curses otherwise waits up to one second to decide whether Esc starts
+        # a key sequence. Local tmux delivers the remaining bytes together, so
+        # a tiny window keeps Alt chords working while bare Esc feels instant.
+        try:
+            curses.set_escdelay(8)
+        except (AttributeError, curses.error):
+            pass
         try:
             curses.curs_set(1)
         except curses.error:
@@ -285,7 +292,7 @@ def edit_text(
             if key == "\x1b":
                 # Esc alone closes. If another key follows immediately, treat
                 # it as an Alt chord (Alt+B/F/D or Alt+Backspace).
-                stdscr.timeout(35)
+                stdscr.timeout(8)
                 try:
                     alt_key = stdscr.get_wch()
                 except curses.error:
@@ -294,7 +301,7 @@ def edit_text(
                     stdscr.timeout(-1)
                 if alt_key in ("[", "O"):
                     sequence = str(alt_key)
-                    stdscr.timeout(20)
+                    stdscr.timeout(8)
                     try:
                         while len(sequence) < 12:
                             part = stdscr.get_wch()
@@ -354,6 +361,17 @@ def edit_text(
                             current[:cursor_column] + current[cursor_column + 1 :]
                         )
                     continue
+                if alt_sequence.endswith("u") and alt_sequence.startswith("["):
+                    fields = alt_sequence[1:-1].split(";")
+                    try:
+                        codepoint = int(fields[0])
+                        modifier = int(fields[1]) if len(fields) > 1 else 1
+                    except ValueError:
+                        codepoint = 0
+                        modifier = 1
+                    if codepoint in {8, 127} and modifier > 1:
+                        delete_word_left()
+                    continue
                 # Consume unknown terminal escape sequences instead of writing
                 # their bytes into the user's note.
                 continue
@@ -384,7 +402,12 @@ def edit_text(
                 cursor_line += 1
                 cursor_column = 0
                 continue
-            if key in (curses.KEY_BACKSPACE, "\b", "\x7f"):
+            if key == "\b":
+                # Modern terminals reserve Ctrl+H for Ctrl+Backspace while
+                # ordinary Backspace arrives as DEL or KEY_BACKSPACE.
+                delete_word_left()
+                continue
+            if key in (curses.KEY_BACKSPACE, "\x7f"):
                 if cursor_column > 0:
                     current = lines[cursor_line]
                     lines[cursor_line] = (

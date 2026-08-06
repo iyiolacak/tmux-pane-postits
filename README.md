@@ -5,12 +5,18 @@ panes.
 
 ## The Codex CLI pain point
 
-Codex CLI users do not usually lose a thread because tmux lost the pane. They
-lose it because every pane contains a huge conversation.
+**Browsing Codex threads is not for the human brain.**
 
-You come back after a break and have to read giant blocks of terminal text just
-to answer: **which thread was mine, what had I already decided, and what was I
-supposed to do next?**
+You are trying to get back to one feature. You know the work exists somewhere
+in your tmux session, but there are 20 or 30 Codex CLI panes and every one is a
+long conversation. So you brute-force read giant blocks of terminal text,
+one pane after another, trying to recover the thread you actually wanted.
+
+That is the real problem: not losing a pane, but losing the sentence that tells
+you where to pick up.
+
+You need to remember: **which thread was mine, what had I already decided, and
+what was I supposed to do next?**
 
 Automatic Codex thread titles do not solve that. They add noise to a surface
 where you already name your own panes. A pane title tells you which workspace
@@ -18,8 +24,10 @@ you opened; it does not tell Future You the one sentence that gets you moving
 again. If you do not look back, you are lowkey cooked.
 
 Pane Post-its solve that narrow problem. Press one key, leave a short note on
-the focused Codex pane, and keep the note invisible until you need it. The note
-belongs to that pane—not to every pane with the same `muzluk` or `codex` title.
+the focused Codex pane, and keep the note invisible until you need it. Later,
+you can glance at the note or search the wall and go straight back to the
+feature you meant to continue. The note belongs to that pane—not to every pane
+with the same `muzluk` or `codex` title.
 
 No AI naming hook is involved. No transcript is parsed. No background process
 tries to summarize your conversations while you work.
@@ -78,7 +86,7 @@ tmux source-file ~/.tmux.conf
 | `Prefix + M` | Open the full editor for longer notes. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
-| `Prefix + P` | Rename the current pane with a blank prompt. |
+| `Prefix + P` | Set an explicit visible label for the current pane with a blank prompt. |
 | `Prefix + ?` | Show the key map. |
 
 The quick composer uses normal readline editing: type, press Enter to save, or
@@ -93,7 +101,9 @@ if you prefer it over Nano.
 ## Pane flags
 
 The selected flag is deliberately loud: a saturated badge plus a matching pane
-title. The amber dot means the pane also has a post-it.
+label. `Prefix + P` controls that label directly, so it stays visible even if
+your shell keeps restoring a title such as `muzluk`. The amber dot means the
+pane also has a post-it.
 
 | Flag | Meaning |
 | --- | --- |

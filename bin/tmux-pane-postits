@@ -97,13 +97,17 @@ def pane_details(target: str) -> Pane:
     value = lambda field: run_tmux(
         "display-message", "-p", "-t", target, f"#{{{field}}}"
     )
+    # Shells can overwrite tmux's native pane title after `select-pane -T`.
+    # Prefer the explicit label owned by this extension whenever it exists.
+    explicit_label = value("@pane_label")
+    has_explicit_label = value("@pane_label_set") == "1"
     pane = Pane(
         pane_id=value("pane_id"),
         session_name=value("session_name"),
         window_id=value("window_id"),
         window_index=value("window_index"),
         pane_index=value("pane_index"),
-        title=value("pane_title"),
+        title=explicit_label if has_explicit_label else value("pane_title"),
     )
     if (
         not pane.pane_id.startswith("%")

@@ -128,6 +128,20 @@ def focused_target() -> str:
     return target
 
 
+def rename_pane(target: str) -> None:
+    """Set a focused pane label without letting tmux reparse its spaces."""
+    pane = pane_details(target)
+    sys.stdout.write(f"{PURPLE}  PANE NAME{RESET}  {DIM}(empty is allowed){RESET}\n\n")
+    sys.stdout.flush()
+    label = input(f"{PINK}  > {RESET}")
+    run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_label", label)
+    run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_label_set", "1")
+    # Keep tmux's native title in sync too; the ribbon uses @pane_label as the
+    # authoritative value when shells later rewrite pane_title.
+    run_tmux("select-pane", "-t", pane.pane_id, "-T", label)
+    run_tmux("refresh-client", "-S", check=False)
+
+
 def ensure_storage() -> None:
     """Create private local storage without adding a project dependency."""
     NOTES_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -862,6 +876,8 @@ def main() -> int:
         preview_note(sys.argv[2])
     elif action == "help" and len(sys.argv) == 2:
         show_help()
+    elif action == "rename" and len(sys.argv) in {2, 3}:
+        rename_pane(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     else:
         raise NoteError("Invalid post-it action or pane target.")
     return 0

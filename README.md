@@ -86,7 +86,7 @@ tmux source-file ~/.tmux.conf
 | `Prefix + M` | Open the full editor for longer notes. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
-| `Prefix + P` | Set an explicit visible label for the current pane with a blank prompt. |
+| `Prefix + P` | Open a blank, safe prompt for an explicit visible pane label. |
 | `Prefix + ?` | Show the key map. |
 
 The quick composer uses normal readline editing: type, press Enter to save, or
@@ -101,9 +101,9 @@ if you prefer it over Nano.
 ## Pane flags
 
 The selected flag is deliberately loud: a saturated badge plus a matching pane
-label. `Prefix + P` controls that label directly, so it stays visible even if
-your shell keeps restoring a title such as `muzluk`. The amber dot means the
-pane also has a post-it.
+label. `Prefix + P` controls that label directly through a small popup, so
+spaces work and it stays visible even if your shell keeps restoring a title such
+as `muzluk`. The amber dot means the pane also has a post-it.
 
 | Flag | Meaning |
 | --- | --- |

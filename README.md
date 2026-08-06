@@ -139,8 +139,8 @@ opens in edit mode with the cursor ready:
 - Ctrl+Delete or Alt+D deletes the next word.
 - Arrows, Home/End, Backspace, Delete, Ctrl+A/E, Ctrl+K/U, and soft wrapping
   work as expected.
-- Enter creates a real line break; Ctrl+S saves; Esc or Ctrl+C closes without
-  saving.
+- Enter creates a real line break; Ctrl+S saves; Esc, Ctrl+C, or `Prefix + m`
+  closes without saving.
 
 Saving an empty existing note removes it while retaining a local recovery copy.
 

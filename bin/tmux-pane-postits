@@ -327,6 +327,23 @@ def edit_text(
 
             if key == "\x03":
                 return None
+            if key == "\x01":
+                # The user's tmux prefix is Ctrl+A. Inside a popup tmux passes
+                # that byte through, so let the familiar Prefix+m chord dismiss
+                # the editor as a fast toggle. A normal Ctrl+A still goes Home.
+                stdscr.timeout(24)
+                try:
+                    following = stdscr.get_wch()
+                except curses.error:
+                    following = None
+                finally:
+                    stdscr.timeout(-1)
+                if following in ("m", "M"):
+                    return None
+                if following is not None:
+                    curses.unget_wch(following)
+                cursor_column = 0
+                continue
             if alt_sequence:
                 current = lines[cursor_line]
                 if alt_sequence.endswith("D"):
@@ -468,7 +485,7 @@ def edit_text(
                     cursor_line = target_line
                     cursor_column = target_start + min(visual_column, len(target_text))
                 continue
-            if key in (curses.KEY_HOME, "\x01"):
+            if key == curses.KEY_HOME:
                 cursor_column = 0
                 continue
             if key in (curses.KEY_END, "\x05"):
@@ -1619,7 +1636,7 @@ def show_help() -> None:
     print(f"{PINK}  Prefix + v{RESET}   {TEXT}Move this pane to another window or a new one{RESET}")
     print()
     print(f"{DIM}  Wall: Enter jumps/resumes · Ctrl+E edits live · Ctrl+D forgets a bookmark.{RESET}")
-    print(f"{DIM}  Editor: Enter newline · Ctrl+S save · Esc/Ctrl+C cancel.{RESET}")
+    print(f"{DIM}  Editor: Enter newline · Ctrl+S save · Esc/Ctrl+C/Prefix+m close.{RESET}")
     print(f"{DIM}  Ctrl+arrows move words · Ctrl+W/Ctrl+Delete remove words.{RESET}")
     print(f"{DIM}  Save an empty note to remove it; a recovery copy is kept.{RESET}")
     print(f"{DIM}  The amber dot beside a pane title means it has a post-it.{RESET}")

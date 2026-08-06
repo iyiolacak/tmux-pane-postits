@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-08-06
 
+- `Prefix + m` now also dismisses its already-open editor, so the key behaves
+  like a fast open/close toggle while preserving ordinary Ctrl+A-to-line-start.
 - `Prefix + P` now captures and locally saves the exact live Codex session ID
   when a pane is named, without reading a transcript or installing a hook.
 - Upgraded `Prefix + w` into a thread wall: it searches named live and closed

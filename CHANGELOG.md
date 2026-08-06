@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1 — 2026-08-06
+
+- Made `Prefix + r` the primary pane-name action and retained `Prefix + P` as
+  its alias; it replaces the unused config-reload binding.
+
 ## 0.3.0 — 2026-08-06
 
 - `Prefix + m` now also dismisses its already-open editor, so the key behaves

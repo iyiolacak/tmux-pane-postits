@@ -110,7 +110,7 @@ Add this once to `~/.tmux.conf`:
 source-file ~/.config/tmux/tmux-pane-postits.conf
 ```
 
-Reload tmux with `Prefix + r` or run:
+Reload tmux after installation by running:
 
 ```sh
 tmux source-file ~/.tmux.conf
@@ -126,7 +126,8 @@ tmux source-file ~/.tmux.conf
 | `Prefix + M` | The same editor, retained as a compatibility alias. |
 | `Prefix + w` | Search threads and post-its; Enter jumps or resumes a saved Codex thread in a new split. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
-| `Prefix + P` | Open a blank, safe pane label prompt and save a live Codex thread with it. |
+| `Prefix + r` | Open a blank, safe pane label prompt and save a live Codex thread with it. |
+| `Prefix + P` | The same pane-name action, retained as an alias. |
 | `Prefix + v` | Move this pane into another window or a new window without restarting it. |
 | `Prefix + ?` | Show the key map. |
 
@@ -150,7 +151,8 @@ the local saved-thread bookmark; it never deletes Codex history or your note.
 ## Pane flags
 
 The selected flag is deliberately loud: a saturated badge plus a matching pane
-label. `Prefix + P` controls that label directly through a small popup, so
+label. `Prefix + r` controls that label directly through a small popup (`Prefix
++ P` remains an alias), so
 spaces work and it stays visible even if your shell keeps restoring a title such
 as `muzluk`. The amber dot means the pane also has a post-it.
 

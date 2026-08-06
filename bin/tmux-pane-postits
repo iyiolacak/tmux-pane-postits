@@ -1543,7 +1543,7 @@ def post_it_wall(source_target: str) -> None:
         entries = thread_wall_entries()
         if not entries:
             print(f"{AMBER}  NO SAVED THREADS OR POST-ITS YET{RESET}\n")
-            print(f"{TEXT}  Name a live Codex pane with Prefix + P, or press Prefix + m to leave a note.{RESET}")
+            print(f"{TEXT}  Name a live Codex pane with Prefix + r, or press Prefix + m to leave a note.{RESET}")
             input(f"\n{DIM}  Press Enter to close.{RESET}")
             return
 
@@ -1632,7 +1632,8 @@ def show_help() -> None:
     print(f"{PINK}  Prefix + M{RESET}   {TEXT}Same editor; compatibility alias{RESET}")
     print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search saved Codex threads and post-its{RESET}")
     print(f"{PINK}  Prefix + C{RESET}   {TEXT}Flag this pane: COOKED, FOCUS, LOW, PARKED…{RESET}")
-    print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename pane and save its live Codex thread{RESET}")
+    print(f"{PINK}  Prefix + r{RESET}   {TEXT}Rename pane and save its live Codex thread{RESET}")
+    print(f"{PINK}  Prefix + P{RESET}   {TEXT}Same pane-name action; compatibility alias{RESET}")
     print(f"{PINK}  Prefix + v{RESET}   {TEXT}Move this pane to another window or a new one{RESET}")
     print()
     print(f"{DIM}  Wall: Enter jumps/resumes · Ctrl+E edits live · Ctrl+D forgets a bookmark.{RESET}")
@@ -1647,7 +1648,6 @@ def show_help() -> None:
     print(f"{PINK}  Prefix + H J K L{RESET}{TEXT}Resize the current pane{RESET}")
     print(f"{PINK}  Prefix + z{RESET}      {TEXT}Toggle pane zoom{RESET}")
     print(f"{PINK}  Prefix + ,{RESET}      {TEXT}Rename the current window{RESET}")
-    print(f"{PINK}  Prefix + r{RESET}      {TEXT}Reload tmux configuration{RESET}")
     print()
     print(f"{DIM}  Notes and saved thread IDs are local. No hooks, AI calls, or background refreshes.{RESET}")
     if sys.stdin.isatty():

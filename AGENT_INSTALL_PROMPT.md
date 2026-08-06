@@ -21,7 +21,7 @@ Before changing anything:
    If a dependency is missing, tell me and ask before installing packages.
 4. Inspect my existing ~/.tmux.conf and any sourced tmux configuration. Preserve
    my prefix, keybindings, status line, and unrelated settings. Point out any
-   conflicts with Prefix+m, Prefix+M, Prefix+w, Prefix+C, Prefix+P, Prefix+v, Prefix+?, or
+   conflicts with Prefix+m, Prefix+M, Prefix+w, Prefix+C, Prefix+r, Prefix+P, Prefix+v, Prefix+?, or
    pane-border-format before replacing those bindings or that format.
 
 Then install it without running repository shell scripts:

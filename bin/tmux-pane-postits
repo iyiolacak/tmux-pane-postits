@@ -17,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import termios
-import textwrap
 import time
 import tty
 import uuid
@@ -73,6 +72,31 @@ def editor_visual_rows(lines: list[str], width: int) -> list[tuple[int, int, str
     return rows
 
 
+def is_word_character(character: str) -> bool:
+    """Match the word boundaries used by familiar code and shell inputs."""
+    return character.isalnum() or character == "_"
+
+
+def previous_word_start(text: str, column: int) -> int:
+    """Find the Ctrl+Left/Ctrl+W boundary before a cursor."""
+    column = max(0, min(column, len(text)))
+    while column > 0 and not is_word_character(text[column - 1]):
+        column -= 1
+    while column > 0 and is_word_character(text[column - 1]):
+        column -= 1
+    return column
+
+
+def next_word_start(text: str, column: int) -> int:
+    """Find the Ctrl+Right/Ctrl+Delete boundary after a cursor."""
+    column = max(0, min(column, len(text)))
+    while column < len(text) and is_word_character(text[column]):
+        column += 1
+    while column < len(text) and not is_word_character(text[column]):
+        column += 1
+    return column
+
+
 def edit_text(
     initial: str,
     title: str,
@@ -87,6 +111,62 @@ def edit_text(
     cursor_line = len(lines) - 1
     cursor_column = len(lines[cursor_line])
     scroll = 0
+
+    def move_word_left() -> None:
+        """Move to the previous word, crossing a line when useful."""
+        nonlocal cursor_line, cursor_column
+        if cursor_column > 0:
+            cursor_column = previous_word_start(lines[cursor_line], cursor_column)
+        elif multiline and cursor_line > 0:
+            cursor_line -= 1
+            cursor_column = previous_word_start(
+                lines[cursor_line], len(lines[cursor_line])
+            )
+
+    def move_word_right() -> None:
+        """Move to the next word, including one on the next line."""
+        nonlocal cursor_line, cursor_column
+        current = lines[cursor_line]
+        destination = next_word_start(current, cursor_column)
+        if destination < len(current) or not multiline or cursor_line + 1 >= len(lines):
+            cursor_column = destination
+            return
+        cursor_line += 1
+        cursor_column = 0
+        while (
+            cursor_column < len(lines[cursor_line])
+            and not is_word_character(lines[cursor_line][cursor_column])
+        ):
+            cursor_column += 1
+
+    def delete_word_left() -> None:
+        """Delete the previous word and naturally join adjacent lines."""
+        nonlocal cursor_line, cursor_column
+        current = lines[cursor_line]
+        if cursor_column > 0:
+            start = previous_word_start(current, cursor_column)
+            lines[cursor_line] = current[:start] + current[cursor_column:]
+            cursor_column = start
+        elif multiline and cursor_line > 0:
+            previous = lines[cursor_line - 1]
+            start = previous_word_start(previous, len(previous))
+            lines[cursor_line - 1] = previous[:start] + current
+            lines.pop(cursor_line)
+            cursor_line -= 1
+            cursor_column = start
+
+    def delete_word_right() -> None:
+        """Delete the next word and naturally join adjacent lines."""
+        nonlocal cursor_line, cursor_column
+        current = lines[cursor_line]
+        if cursor_column < len(current):
+            end = next_word_start(current, cursor_column)
+            lines[cursor_line] = current[:cursor_column] + current[end:]
+        elif multiline and cursor_line + 1 < len(lines):
+            following = lines[cursor_line + 1]
+            end = next_word_start(following, 0)
+            lines[cursor_line] = current + following[end:]
+            lines.pop(cursor_line + 1)
 
     def run(stdscr: Any) -> str | None:
         """Run the editor and always let curses restore the terminal on exit."""
@@ -103,7 +183,7 @@ def edit_text(
         try:
             curses.use_default_colors()
             curses.init_pair(1, 224, -1)
-            curses.init_pair(2, 213, -1)
+            curses.init_pair(2, 189, -1)
             curses.init_pair(3, 103, -1)
         except curses.error:
             pass
@@ -200,6 +280,35 @@ def edit_text(
                 key = stdscr.get_wch()
             except KeyboardInterrupt:
                 return None
+            alt_key: str | int | None = None
+            alt_sequence = ""
+            if key == "\x1b":
+                # Esc alone closes. If another key follows immediately, treat
+                # it as an Alt chord (Alt+B/F/D or Alt+Backspace).
+                stdscr.timeout(35)
+                try:
+                    alt_key = stdscr.get_wch()
+                except curses.error:
+                    return None
+                finally:
+                    stdscr.timeout(-1)
+                if alt_key in ("[", "O"):
+                    sequence = str(alt_key)
+                    stdscr.timeout(20)
+                    try:
+                        while len(sequence) < 12:
+                            part = stdscr.get_wch()
+                            if not isinstance(part, str):
+                                break
+                            sequence += part
+                            if part.isalpha() or part == "~":
+                                break
+                    except curses.error:
+                        pass
+                    finally:
+                        stdscr.timeout(-1)
+                    alt_sequence = sequence
+                    alt_key = None
             key_name = ""
             if isinstance(key, int):
                 try:
@@ -207,8 +316,61 @@ def edit_text(
                 except curses.error:
                     key_name = ""
 
-            if key in ("\x1b", "\x03"):
+            if key == "\x03":
                 return None
+            if alt_sequence:
+                current = lines[cursor_line]
+                if alt_sequence.endswith("D"):
+                    if ";" in alt_sequence:
+                        move_word_left()
+                    elif cursor_column > 0:
+                        cursor_column -= 1
+                    continue
+                if alt_sequence.endswith("C"):
+                    if ";" in alt_sequence:
+                        move_word_right()
+                    elif cursor_column < len(current):
+                        cursor_column += 1
+                    continue
+                if alt_sequence.endswith("A") and cursor_visual > 0:
+                    _current_line, current_start, _current_text = visual[cursor_visual]
+                    target_line, target_start, target_text = visual[cursor_visual - 1]
+                    visual_column = cursor_column - current_start
+                    cursor_line = target_line
+                    cursor_column = target_start + min(visual_column, len(target_text))
+                    continue
+                if alt_sequence.endswith("B") and cursor_visual + 1 < len(visual):
+                    _current_line, current_start, _current_text = visual[cursor_visual]
+                    target_line, target_start, target_text = visual[cursor_visual + 1]
+                    visual_column = cursor_column - current_start
+                    cursor_line = target_line
+                    cursor_column = target_start + min(visual_column, len(target_text))
+                    continue
+                if alt_sequence.endswith("3~"):
+                    if ";" in alt_sequence:
+                        delete_word_right()
+                    elif cursor_column < len(current):
+                        lines[cursor_line] = (
+                            current[:cursor_column] + current[cursor_column + 1 :]
+                        )
+                    continue
+                # Consume unknown terminal escape sequences instead of writing
+                # their bytes into the user's note.
+                continue
+            if alt_key in ("b", "B"):
+                move_word_left()
+                continue
+            if alt_key in ("f", "F"):
+                move_word_right()
+                continue
+            if alt_key in ("\b", "\x7f"):
+                delete_word_left()
+                continue
+            if alt_key in ("d", "D"):
+                delete_word_right()
+                continue
+            if alt_key is not None:
+                continue
             if key == "\x13":
                 if multiline:
                     return "\n".join(lines).rstrip("\n") + ("\n" if any(lines) else "")
@@ -250,11 +412,7 @@ def edit_text(
                     cursor_column = len(lines[cursor_line])
                 continue
             if key_name.startswith("kLFT"):
-                current = lines[cursor_line]
-                while cursor_column > 0 and current[cursor_column - 1].isspace():
-                    cursor_column -= 1
-                while cursor_column > 0 and not current[cursor_column - 1].isspace():
-                    cursor_column -= 1
+                move_word_left()
                 continue
             if key in (curses.KEY_RIGHT, "\x06"):
                 if cursor_column < len(lines[cursor_line]):
@@ -264,11 +422,10 @@ def edit_text(
                     cursor_column = 0
                 continue
             if key_name.startswith("kRIT"):
-                current = lines[cursor_line]
-                while cursor_column < len(current) and current[cursor_column].isspace():
-                    cursor_column += 1
-                while cursor_column < len(current) and not current[cursor_column].isspace():
-                    cursor_column += 1
+                move_word_right()
+                continue
+            if key_name.startswith("kDC"):
+                delete_word_right()
                 continue
             if key in (curses.KEY_UP,) or key_name.startswith("kUP"):
                 if cursor_visual > 0:
@@ -300,14 +457,7 @@ def edit_text(
                 cursor_column = 0
                 continue
             if key == "\x17":
-                current = lines[cursor_line]
-                start = cursor_column
-                while start > 0 and current[start - 1].isspace():
-                    start -= 1
-                while start > 0 and not current[start - 1].isspace():
-                    start -= 1
-                lines[cursor_line] = current[:start] + current[cursor_column:]
-                cursor_column = start
+                delete_word_left()
                 continue
             if key == "\t":
                 insertion = "  " if multiline else " "
@@ -789,79 +939,6 @@ def archive_note_file(note_id: str) -> None:
     destination.chmod(0o600)
 
 
-def quick_note(target: str) -> None:
-    """Create a note in the same built-in editor used for later changes."""
-    pane = pane_details(target)
-    resolve_color(pane)
-    existing_id = resolve_note(pane)
-    if existing_id:
-        open_note(target)
-        return
-
-    content = edit_text(
-        "",
-        f"NEW POST-IT · {pane.title or pane.address}",
-        "Leave Future You the exact next move.",
-        multiline=True,
-    )
-    if content is None:
-        return
-    persist_note_content(pane, None, content)
-
-
-def delete_note(pane: Pane, note_id: str) -> None:
-    """Remove a note from the pane while retaining a recovery copy."""
-    ensure_storage()
-    with LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file, fcntl.LOCK_EX)
-        notes = load_index()
-        notes.pop(note_id, None)
-        archive_note_file(note_id)
-        save_index(notes)
-    set_live_note_id(pane, None)
-    run_tmux("display-message", "Post-it removed · recovery copy kept", check=False)
-
-
-def view_note(target: str) -> None:
-    """Print the current note for a read-only popup."""
-    pane = pane_details(target)
-    resolve_color(pane)
-    note_id = resolve_note(pane)
-    print(f"{AMBER}  POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}")
-    print(f"{DIM}  {pane.address} · e edits · d removes · Esc closes{RESET}\n")
-    if not note_id:
-        print(f"{TEXT}  No post-it here yet.{RESET}")
-        print(f"{DIM}  Press Prefix + M when you want to leave one.{RESET}")
-        return
-    try:
-        content = note_path(note_id).read_text(encoding="utf-8")
-    except OSError as error:
-        raise NoteError(f"Cannot read this post-it: {error}") from error
-    print(content.rstrip())
-
-
-def wrapped_note_lines(content: str, width: int) -> list[str]:
-    """Wrap note text to the popup while preserving intentional blank lines."""
-    result: list[str] = []
-    wrap_width = max(24, width - 6)
-    for line in content.expandtabs(2).splitlines():
-        if not line:
-            result.append("")
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        prefix = line[:indent]
-        wrapped = textwrap.wrap(
-            line.strip(),
-            width=max(20, wrap_width - indent),
-            replace_whitespace=False,
-            drop_whitespace=True,
-            break_long_words=False,
-            break_on_hyphens=False,
-        ) or [""]
-        result.extend(prefix + part for part in wrapped)
-    return result or [""]
-
-
 def read_key() -> str:
     """Read one interaction key without requiring Enter."""
     descriptor = sys.stdin.fileno()
@@ -885,69 +962,9 @@ def read_key() -> str:
         termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
 
 
-def render_note_overlay(pane: Pane, content: str, offset: int, prompt: str = "") -> int:
-    """Draw a clean post-it surface with one compact action strip."""
-    terminal = shutil.get_terminal_size(fallback=(96, 26))
-    lines = wrapped_note_lines(content, terminal.columns)
-    body_height = max(4, terminal.lines - 5)
-    maximum_offset = max(0, len(lines) - body_height)
-    offset = max(0, min(offset, maximum_offset))
-    visible = lines[offset : offset + body_height]
-
-    sys.stdout.write("\033[2J\033[H")
-    sys.stdout.write(f"{AMBER}  POST-IT{RESET}  {PINK}{pane.title or pane.address}{RESET}\n")
-    sys.stdout.write(f"{DIM}  {pane.address}{RESET}\n\n")
-    for line in visible:
-        sys.stdout.write(f"{TEXT}  {line}{RESET}\n")
-
-    scroll_hint = "  j/k scroll" if maximum_offset else ""
-    footer = prompt or f"e edit   c color   d remove   q close{scroll_hint}"
-    sys.stdout.write(f"\033[{terminal.lines};1H{DIM}  {footer}{RESET}\033[K")
-    sys.stdout.flush()
-    return offset
-
-
 def open_note(target: str) -> None:
-    """Create immediately when empty; otherwise open the clean action overlay."""
-    pane = pane_details(target)
-    resolve_color(pane)
-    note_id = resolve_note(pane)
-    if not note_id:
-        quick_note(target)
-        return
-
-    offset = 0
-    while True:
-        try:
-            content = note_path(note_id).read_text(encoding="utf-8")
-        except OSError as error:
-            raise NoteError(f"Cannot read this post-it: {error}") from error
-        offset = render_note_overlay(pane, content, offset)
-        key = read_key()
-        if key in {"q", "Q", "\x1b", "\x03"}:
-            return
-        if key in {"j", "\x1b[B"}:
-            offset += 1
-            continue
-        if key in {"k", "\x1b[A"}:
-            offset -= 1
-            continue
-        if key in {"e", "E"}:
-            edit_note(target)
-            replacement_id = resolve_note(pane)
-            if not replacement_id:
-                return
-            note_id = replacement_id
-            offset = 0
-            continue
-        if key in {"c", "C"}:
-            color_picker(target)
-            continue
-        if key in {"d", "D"}:
-            render_note_overlay(pane, content, offset, "Remove this post-it?  y yes · any key keep")
-            if read_key().lower() == "y":
-                delete_note(pane, note_id)
-                return
+    """Open directly into editing; reading and changing are one fast action."""
+    edit_note(target)
 
 
 def preview_note(note_id: str) -> None:
@@ -1014,7 +1031,7 @@ def post_it_wall() -> None:
         entries = active_post_its()
         if not entries:
             print(f"{AMBER}  NO POST-ITS YET{RESET}\n")
-            print(f"{TEXT}  Close this popup, then press Prefix + M on any pane.{RESET}")
+            print(f"{TEXT}  Close this popup, then press Prefix + m on any pane.{RESET}")
             input(f"\n{DIM}  Press Enter to close.{RESET}")
             return
 
@@ -1074,15 +1091,16 @@ def show_help() -> None:
     print(f"{PURPLE}  TMUX POST-ITS{RESET}")
     print(f"{DIM}  Prefix is Ctrl+A. Press and release it, then press the key.{RESET}")
     print()
-    print(f"{PINK}  Prefix + m{RESET}   {TEXT}Create, or browse this pane's post-it{RESET}")
-    print(f"{PINK}  Prefix + M{RESET}   {TEXT}Open the built-in multiline editor{RESET}")
+    print(f"{PINK}  Prefix + m{RESET}   {TEXT}Open this pane's post-it ready to edit{RESET}")
+    print(f"{PINK}  Prefix + M{RESET}   {TEXT}Same editor; compatibility alias{RESET}")
     print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search the post-it wall and jump to a pane{RESET}")
     print(f"{PINK}  Prefix + C{RESET}   {TEXT}Flag this pane: COOKED, FOCUS, LOW, PARKED…{RESET}")
     print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename this pane locally{RESET}")
     print()
     print(f"{DIM}  In the wall: Enter jumps · Ctrl+E edits · Esc closes.{RESET}")
     print(f"{DIM}  Editor: Enter newline · Ctrl+S save · Esc/Ctrl+C cancel.{RESET}")
-    print(f"{DIM}  Remove with d, or save an empty note; a recovery copy is kept.{RESET}")
+    print(f"{DIM}  Ctrl+arrows move words · Ctrl+W/Ctrl+Delete remove words.{RESET}")
+    print(f"{DIM}  Save an empty note to remove it; a recovery copy is kept.{RESET}")
     print(f"{DIM}  The amber dot beside a pane title means it has a post-it.{RESET}")
     print()
     print(f"{PURPLE}  EVERYDAY TMUX{RESET}")
@@ -1103,13 +1121,11 @@ def main() -> int:
     """Dispatch one explicit post-it action."""
     if len(sys.argv) < 2:
         raise NoteError(
-            "Usage: tmux-pane-note open|view|edit|wall|color-picker|color|preview|help [target]"
+            "Usage: tmux-pane-note open|edit|wall|color-picker|color|preview|help [target]"
         )
     action = sys.argv[1]
     if action == "open" and len(sys.argv) in {2, 3}:
         open_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
-    elif action == "view" and len(sys.argv) == 3:
-        view_note(sys.argv[2])
     elif action == "edit" and len(sys.argv) in {2, 3}:
         edit_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     elif action == "wall" and len(sys.argv) == 2:

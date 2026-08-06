@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Open `Prefix + m` directly in the built-in editor instead of a read-only
+  overlay; `Prefix + M` remains an alias.
+- Added soft-wrapped multiline editing with safe save and cancel behavior.
+- Added Ctrl/Alt word navigation, backward-word deletion, forward-word
+  deletion, punctuation-aware boundaries, and cross-line behavior.
+- Added native pane-name editing so terminal escape sequences never become
+  label text.
+
 ## 0.1.1 — 2026-08-05
 
 - Added a dedicated one-line quick composer for `Prefix + m`.

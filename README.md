@@ -119,21 +119,25 @@ tmux source-file ~/.tmux.conf
 
 | Key | What it does |
 | --- | --- |
-| `Prefix + m` | Create a post-it, or browse the existing one. |
-| `Prefix + M` | Open the built-in multiline editor directly. |
+| `Prefix + m` | Open this pane's post-it directly in edit mode. |
+| `Prefix + M` | The same editor, retained as a compatibility alias. |
 | `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
 | `Prefix + P` | Open a blank, safe prompt for an explicit visible pane label. |
 | `Prefix + ?` | Show the key map. |
 
-The built-in editor behaves like a small native terminal text field: arrows,
-Home/End, Backspace, Delete, Ctrl+A/E, Ctrl+K/U/W, and soft wrapping all work.
-Enter creates a real line break; Ctrl+S saves; Esc or Ctrl+C closes without
-saving. Saving an empty existing note removes it while retaining a local
-recovery copy.
+The built-in editor behaves like a small native terminal text field. It always
+opens in edit mode with the cursor ready:
 
-Inside an existing post-it: `e` edits, `c` changes color, `d` removes with a
-confirmation, and `q`, Esc, or Ctrl+C closes.
+- Ctrl+Left/Right or Alt+B/F jumps by word.
+- Ctrl+W or Alt+Backspace deletes the previous word.
+- Ctrl+Delete or Alt+D deletes the next word.
+- Arrows, Home/End, Backspace, Delete, Ctrl+A/E, Ctrl+K/U, and soft wrapping
+  work as expected.
+- Enter creates a real line break; Ctrl+S saves; Esc or Ctrl+C closes without
+  saving.
+
+Saving an empty existing note removes it while retaining a local recovery copy.
 
 ## Pane flags
 

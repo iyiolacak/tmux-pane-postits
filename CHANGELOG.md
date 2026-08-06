@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- `Prefix + P` now captures and locally saves the exact live Codex session ID
+  when a pane is named, without reading a transcript or installing a hook.
+- Upgraded `Prefix + w` into a thread wall: it searches named live and closed
+  Codex threads alongside ordinary post-its, and resumes closed threads in an
+  adaptive 50/50 split with their post-it and pane color restored.
+- Added `Prefix + v` to move the current pane into another tmux window or a
+  new window without restarting its process.
+
 ## 0.2.0 — 2026-08-06
 
 - Open `Prefix + m` directly in the built-in editor instead of a read-only

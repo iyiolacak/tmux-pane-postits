@@ -21,7 +21,7 @@ Before changing anything:
    If a dependency is missing, tell me and ask before installing packages.
 4. Inspect my existing ~/.tmux.conf and any sourced tmux configuration. Preserve
    my prefix, keybindings, status line, and unrelated settings. Point out any
-   conflicts with Prefix+m, Prefix+M, Prefix+w, Prefix+C, Prefix+P, Prefix+?, or
+   conflicts with Prefix+m, Prefix+M, Prefix+w, Prefix+C, Prefix+P, Prefix+v, Prefix+?, or
    pane-border-format before replacing those bindings or that format.
 
 Then install it without running repository shell scripts:
@@ -41,12 +41,14 @@ Validate the result:
 1. Confirm the installed runtime is executable and passes a Python syntax
    check.
 2. Confirm tmux can source the installed config without errors.
-3. Confirm all six bindings exist and still use my current tmux prefix.
+3. Confirm all seven bindings exist and still use my current tmux prefix.
 4. Verify Prefix+P changes the extension's explicit visible pane label, even
    when the shell's native pane title is something like "muzluk".
 5. Verify a note created with Prefix+m is attached only to the focused pane and
    does not appear on another pane with the same title.
-6. Verify no tmux hooks, cron entries, services, or background processes were
+6. Verify naming a live Codex pane saves only its exact local session UUID and
+   that Prefix+w can resume a closed saved thread in a new split.
+7. Verify no tmux hooks, cron entries, services, or background processes were
    added.
 
 Do not expose or print my existing note contents. Notes must remain local under

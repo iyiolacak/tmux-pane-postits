@@ -34,6 +34,8 @@ INDEX_PATH = DATA_ROOT / "index.json"
 LOCK_PATH = DATA_ROOT / "index.lock"
 COLOR_INDEX_PATH = DATA_ROOT / "colors.json"
 COLOR_LOCK_PATH = DATA_ROOT / "colors.lock"
+THREAD_INDEX_PATH = DATA_ROOT / "threads.json"
+THREAD_LOCK_PATH = DATA_ROOT / "threads.lock"
 
 # Names explain intent in the picker; hex values match the existing tmux palette.
 PANE_COLORS = {
@@ -512,6 +514,9 @@ class Pane:
     window_index: str
     pane_index: str
     title: str
+    pid: str
+    current_path: str
+    current_command: str
 
     @property
     def address(self) -> str:
@@ -549,6 +554,9 @@ def pane_details(target: str) -> Pane:
         window_index=value("window_index"),
         pane_index=value("pane_index"),
         title=explicit_label if has_explicit_label else value("pane_title"),
+        pid=value("pane_pid"),
+        current_path=value("pane_current_path"),
+        current_command=value("pane_current_command"),
     )
     if (
         not pane.pane_id.startswith("%")
@@ -556,6 +564,7 @@ def pane_details(target: str) -> Pane:
         or not pane.window_id.startswith("@")
         or not pane.window_index
         or not pane.pane_index
+        or not pane.pid.isdigit()
     ):
         raise NoteError("Could not resolve the focused tmux pane; nothing was saved.")
     return pane
@@ -585,6 +594,18 @@ def rename_pane(target: str) -> None:
     # Keep tmux's native title in sync too; the ribbon uses @pane_label as the
     # authoritative value when shells later rewrite pane_title.
     run_tmux("select-pane", "-t", pane.pane_id, "-T", label)
+    if label:
+        thread_id = capture_thread_id(pane)
+        if thread_id:
+            save_thread_bookmark(pane, thread_id, label)
+            bind_pane_metadata_to_thread(pane, thread_id)
+            run_tmux("display-message", "Pane named · Codex thread saved", check=False)
+        else:
+            run_tmux(
+                "display-message", "Pane named · no live Codex thread found", check=False
+            )
+    elif thread_id_for_pane(pane):
+        run_tmux("display-message", "Pane label cleared · bookmark kept", check=False)
     run_tmux("refresh-client", "-S", check=False)
 
 
@@ -665,6 +686,177 @@ def save_color_index(colors: dict[str, dict[str, Any]]) -> None:
             pass
 
 
+def load_thread_index() -> dict[str, dict[str, Any]]:
+    """Load named Codex thread bookmarks without touching Codex transcripts."""
+    if not THREAD_INDEX_PATH.exists():
+        return {}
+    try:
+        payload = json.loads(THREAD_INDEX_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise NoteError(f"Cannot read {THREAD_INDEX_PATH}: {error}") from error
+    threads = payload.get("threads")
+    if not isinstance(threads, dict):
+        raise NoteError(f"Invalid thread index: {THREAD_INDEX_PATH}")
+    return threads
+
+
+def save_thread_index(threads: dict[str, dict[str, Any]]) -> None:
+    """Atomically save the tiny local map from label to resumable thread ID."""
+    ensure_storage()
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix="threads.", suffix=".json", dir=DATA_ROOT
+    )
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as temporary:
+            json.dump({"version": 1, "threads": threads}, temporary, indent=2)
+            temporary.write("\n")
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.chmod(temporary_name, 0o600)
+        os.replace(temporary_name, THREAD_INDEX_PATH)
+    finally:
+        try:
+            os.unlink(temporary_name)
+        except FileNotFoundError:
+            pass
+
+
+def thread_id_for_pane(pane: Pane) -> str | None:
+    """Return only validated live thread metadata stored on this tmux pane."""
+    value = run_tmux(
+        "show-option", "-pqv", "-t", pane.pane_id, "@pane_thread_id", check=False
+    )
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, AttributeError):
+        return None
+
+
+def set_live_thread_id(pane: Pane, thread_id: str) -> None:
+    """Attach an exact Codex UUID to a live pane without a lifecycle hook."""
+    run_tmux("set-option", "-p", "-t", pane.pane_id, "@pane_thread_id", thread_id)
+
+
+def thread_id_from_rollout_path(path: str) -> str | None:
+    """Read a UUID from Codex's open rollout filename, never its contents."""
+    filename = Path(path).name
+    if filename.endswith(".zst"):
+        filename = filename[: -len(".zst")]
+    if not filename.startswith("rollout-") or not filename.endswith(".jsonl"):
+        return None
+    try:
+        return str(uuid.UUID(filename[-42:-6]))
+    except ValueError:
+        return None
+
+
+def descendant_processes(root_pid: str) -> list[int]:
+    """Find a pane's descendants with ps so this works outside Linux too."""
+    result = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,comm="],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return []
+    children: dict[int, list[int]] = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 2)
+        if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        children.setdefault(int(fields[1]), []).append(int(fields[0]))
+    pending = [int(root_pid)]
+    discovered: list[int] = []
+    while pending:
+        pid = pending.pop(0)
+        discovered.append(pid)
+        pending.extend(children.get(pid, []))
+    return discovered
+
+
+def rollout_path_for_process(pid: int) -> str | None:
+    """Find a live rollout file via /proc or the standard macOS lsof fallback."""
+    fd_root = Path(f"/proc/{pid}/fd")
+    if fd_root.is_dir():
+        try:
+            for descriptor in fd_root.iterdir():
+                thread_id = thread_id_from_rollout_path(os.readlink(descriptor))
+                if thread_id:
+                    return str(descriptor.resolve())
+        except OSError:
+            pass
+        # Linux already exposes every open descriptor through /proc. Avoid an
+        # lsof subprocess per descendant when this is simply not a Codex pane.
+        return None
+    if not shutil.which("lsof"):
+        return None
+    result = subprocess.run(
+        ["lsof", "-a", "-p", str(pid), "-Fn"],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=3,
+    )
+    for line in result.stdout.splitlines():
+        if line.startswith("n") and thread_id_from_rollout_path(line[1:]):
+            return line[1:]
+    return None
+
+
+def capture_thread_id(pane: Pane) -> str | None:
+    """Capture the focused Codex UUID only when the user explicitly names it."""
+    for pid in descendant_processes(pane.pid):
+        rollout_path = rollout_path_for_process(pid)
+        if rollout_path:
+            return thread_id_from_rollout_path(rollout_path)
+    return None
+
+
+def save_thread_bookmark(pane: Pane, thread_id: str, label: str) -> None:
+    """Remember one named thread locally so it can outlive its tmux pane."""
+    ensure_storage()
+    with THREAD_LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        threads = load_thread_index()
+        previous = threads.get(thread_id, {})
+        threads[thread_id] = {
+            "label": label or str(previous.get("label", "")),
+            "cwd": pane.current_path or str(previous.get("cwd", "")),
+            "created_at": float(previous.get("created_at", time.time())),
+            "updated_at": time.time(),
+        }
+        save_thread_index(threads)
+
+
+def bind_pane_metadata_to_thread(pane: Pane, thread_id: str) -> None:
+    """Promote this pane's note and color from a coordinate to its thread UUID."""
+    set_live_thread_id(pane, thread_id)
+    note_id = resolve_note(pane, attach=False)
+    if note_id:
+        with LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            notes = load_index()
+            if note_id in notes:
+                notes[note_id]["thread_id"] = thread_id
+                notes[note_id]["updated_at"] = time.time()
+                save_index(notes)
+    color_key = resolve_color(pane, attach=False)
+    if color_key:
+        with COLOR_LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            colors = load_color_index()
+            for metadata in colors.values():
+                if (
+                    metadata.get("session_name") == pane.session_name
+                    and str(metadata.get("window_index")) == pane.window_index
+                    and str(metadata.get("pane_index")) == pane.pane_index
+                ):
+                    metadata["thread_id"] = thread_id
+                    metadata["updated_at"] = time.time()
+            save_color_index(colors)
+
+
 def note_path(note_id: str) -> Path:
     """Resolve a generated ID to its private Markdown file."""
     if not note_id or any(character not in "0123456789abcdef-" for character in note_id):
@@ -714,7 +906,7 @@ def set_live_color(pane: Pane, color_key: str | None) -> None:
 
 
 def resolve_color(pane: Pane, attach: bool = True) -> str | None:
-    """Recover a color only from this live pane or its exact restored slot."""
+    """Recover a color from a live pane, its Codex thread, or its restored slot."""
     live_hex = run_tmux(
         "show-option", "-pqv", "-t", pane.pane_id, "@pane_color", check=False
     )
@@ -723,6 +915,22 @@ def resolve_color(pane: Pane, attach: bool = True) -> str | None:
             return color_key
 
     colors = load_color_index()
+    thread_id = thread_id_for_pane(pane)
+    if thread_id:
+        thread_matches = [
+            (record_id, metadata)
+            for record_id, metadata in colors.items()
+            if metadata.get("thread_id") == thread_id
+            and metadata.get("color") in PANE_COLORS
+        ]
+        if thread_matches:
+            _record_id, metadata = max(
+                thread_matches, key=lambda item: item[1].get("updated_at", 0)
+            )
+            color_key = str(metadata["color"])
+            if attach:
+                set_live_color(pane, color_key)
+            return color_key
     matches = [
         (record_id, metadata)
         for record_id, metadata in colors.items()
@@ -748,6 +956,7 @@ def resolve_color(pane: Pane, attach: bool = True) -> str | None:
 def choose_color(target: str, color_key: str | None) -> None:
     """Persist one explicit color choice against this pane's restored position."""
     pane = pane_details(target)
+    thread_id = thread_id_for_pane(pane)
     if color_key is not None and color_key not in PANE_COLORS:
         raise NoteError(f"Unknown pane color: {color_key}")
     ensure_storage()
@@ -762,6 +971,7 @@ def choose_color(target: str, color_key: str | None) -> None:
                 and str(metadata.get("window_index")) == pane.window_index
                 and str(metadata.get("pane_index")) == pane.pane_index
             )
+            and not (thread_id and metadata.get("thread_id") == thread_id)
         }
         if color_key:
             colors[str(uuid.uuid4())] = {
@@ -770,6 +980,7 @@ def choose_color(target: str, color_key: str | None) -> None:
                 "pane_index": pane.pane_index,
                 "pane_title": pane.title,
                 "color": color_key,
+                "thread_id": thread_id,
                 "updated_at": time.time(),
             }
         save_color_index(colors)
@@ -835,9 +1046,9 @@ def usable_note(notes: dict[str, dict[str, Any]], note_id: str) -> bool:
 def resolve_note(pane: Pane, attach: bool = True) -> str | None:
     """Find a pane's note after normal use or a tmux-resurrect restart.
 
-    The live tmux option follows a pane while it is moved. After a full restart,
-    only the restored session/window/pane coordinate is authoritative. Pane
-    titles are intentionally never matched because many panes share a title.
+    The live tmux option follows a pane while it is moved. Named Codex panes
+    then prefer their exact thread UUID. Ordinary panes keep coordinate-based
+    restore matching; titles are intentionally never used as identity.
     """
     ensure_storage()
     notes = load_index()
@@ -846,6 +1057,19 @@ def resolve_note(pane: Pane, attach: bool = True) -> str | None:
     )
     if usable_note(notes, live_id):
         return live_id
+
+    thread_id = thread_id_for_pane(pane)
+    if thread_id:
+        thread_matches = [
+            note_id
+            for note_id, metadata in notes.items()
+            if metadata.get("thread_id") == thread_id and usable_note(notes, note_id)
+        ]
+        if thread_matches:
+            note_id = max(thread_matches, key=lambda item: notes[item].get("updated_at", 0))
+            if attach:
+                set_live_note_id(pane, note_id)
+            return note_id
 
     matches = [
         note_id
@@ -926,6 +1150,7 @@ def persist_note_content(pane: Pane, existing_id: str | None, content: str) -> N
             "window_index": pane.window_index,
             "pane_index": pane.pane_index,
             "pane_title": pane.title,
+            "thread_id": thread_id_for_pane(pane),
             "updated_at": time.time(),
         }
         save_index(notes)
@@ -1027,6 +1252,165 @@ def active_post_its() -> list[tuple[Pane, str, dict[str, Any]]]:
     return active
 
 
+def live_thread_panes(known_threads: dict[str, dict[str, Any]]) -> dict[str, Pane]:
+    """Find saved threads that are currently open, only while the wall is open."""
+    live: dict[str, Pane] = {}
+    pane_ids = run_tmux("list-panes", "-a", "-F", "#{pane_id}").splitlines()
+    for pane_id in pane_ids:
+        try:
+            pane = pane_details(pane_id)
+            thread_id = thread_id_for_pane(pane)
+            # A manually resumed Codex pane may not have our small tmux option
+            # yet. Capture it on this explicit lookup, never in a hook.
+            if not thread_id and pane.current_command == "codex":
+                captured = capture_thread_id(pane)
+                if captured and captured in known_threads:
+                    bind_pane_metadata_to_thread(pane, captured)
+                    thread_id = captured
+            if thread_id and thread_id in known_threads:
+                live[thread_id] = pane
+        except NoteError:
+            continue
+    return live
+
+
+def note_for_thread(
+    notes: dict[str, dict[str, Any]], thread_id: str
+) -> tuple[str, dict[str, Any]] | None:
+    """Return the newest private post-it bound to one exact Codex thread."""
+    matches = [
+        (note_id, metadata)
+        for note_id, metadata in notes.items()
+        if metadata.get("thread_id") == thread_id and usable_note(notes, note_id)
+    ]
+    return max(matches, key=lambda item: item[1].get("updated_at", 0)) if matches else None
+
+
+def pane_split_flag(pane: Pane) -> str:
+    """Prefer a right split for wide panes and a lower split for tall ones."""
+    dimensions = run_tmux(
+        "display-message", "-p", "-t", pane.pane_id, "#{pane_width}\t#{pane_height}"
+    ).split("\t")
+    try:
+        width, height = (int(value) for value in dimensions)
+    except ValueError:
+        return "-h"
+    return "-h" if width >= height * 2 else "-v"
+
+
+def resume_thread(thread_id: str, source_target: str) -> None:
+    """Resume a saved Codex session in a focused 50/50 split beside its source."""
+    try:
+        thread_id = str(uuid.UUID(thread_id))
+    except ValueError as error:
+        raise NoteError("Invalid saved Codex thread identifier.") from error
+    if not shutil.which("codex"):
+        raise NoteError("Cannot resume: the `codex` command is not available.")
+    threads = load_thread_index()
+    bookmark = threads.get(thread_id)
+    if not bookmark:
+        raise NoteError("That saved Codex thread no longer exists in this wall.")
+    source = pane_details(source_target)
+    cwd = str(bookmark.get("cwd") or source.current_path or Path.home())
+    if not Path(cwd).is_dir():
+        cwd = source.current_path or str(Path.home())
+    new_target = run_tmux(
+        "split-window",
+        pane_split_flag(source),
+        "-p",
+        "50",
+        "-c",
+        cwd,
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        source.pane_id,
+    )
+    if not new_target.startswith("%"):
+        raise NoteError("tmux did not create a pane for the resumed Codex thread.")
+    run_tmux("select-pane", "-t", new_target)
+    resumed = pane_details(new_target)
+    label = str(bookmark.get("label") or "Codex thread")
+    run_tmux("set-option", "-p", "-t", new_target, "@pane_label", label)
+    run_tmux("set-option", "-p", "-t", new_target, "@pane_label_set", "1")
+    run_tmux("select-pane", "-t", new_target, "-T", label)
+    bind_pane_metadata_to_thread(resumed, thread_id)
+    hydrate_pane(new_target)
+    run_tmux("send-keys", "-t", new_target, "-l", f"codex resume {thread_id}")
+    run_tmux("send-keys", "-t", new_target, "Enter")
+    run_tmux("display-message", "Codex thread resumed in a new split", check=False)
+
+
+def forget_thread_bookmark(thread_id: str) -> None:
+    """Forget one local wall entry without touching Codex or its saved note."""
+    ensure_storage()
+    with THREAD_LOCK_PATH.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        threads = load_thread_index()
+        if thread_id not in threads:
+            return
+        threads.pop(thread_id)
+        save_thread_index(threads)
+    run_tmux("display-message", "Thread bookmark forgotten · Codex history kept", check=False)
+
+
+def preview_wall_entry(kind: str, identifier: str) -> None:
+    """Render the post-it associated with a wall row, when it has one."""
+    notes = load_index()
+    if kind == "thread":
+        match = note_for_thread(notes, identifier)
+        if not match:
+            print(f"{DIM}No post-it on this saved thread yet.{RESET}")
+            return
+        preview_note(match[0])
+        return
+    if kind == "note":
+        preview_note(identifier)
+
+
+def thread_wall_entries() -> list[tuple[str, str, str, str, str, str]]:
+    """Build one searchable library of saved threads and ordinary live notes."""
+    threads = load_thread_index()
+    notes = load_index()
+    live_threads = live_thread_panes(threads)
+    entries: list[tuple[str, str, str, str, str, str]] = []
+    represented_note_ids: set[str] = set()
+
+    for thread_id, bookmark in threads.items():
+        live_pane = live_threads.get(thread_id)
+        note_match = note_for_thread(notes, thread_id)
+        if note_match:
+            note_id, metadata = note_match
+            represented_note_ids.add(note_id)
+            preview = clean_preview(note_path(note_id).read_text(encoding="utf-8"))
+            updated_at = float(metadata.get("updated_at", bookmark.get("updated_at", 0)))
+        else:
+            preview = "(no post-it yet)"
+            updated_at = float(bookmark.get("updated_at", 0))
+        label = str(bookmark.get("label") or "unnamed Codex thread")
+        cwd = str(bookmark.get("cwd") or "unknown folder")
+        location = f"LIVE · {live_pane.address}" if live_pane else "CLOSED · resume in split"
+        entries.append(("thread", thread_id, location, f"{label} · {cwd}", preview, updated_label(updated_at)))
+
+    for pane, note_id, metadata in active_post_its():
+        if note_id in represented_note_ids:
+            continue
+        content = note_path(note_id).read_text(encoding="utf-8")
+        title = pane.title or "untitled pane"
+        entries.append(
+            (
+                "note",
+                note_id,
+                f"LIVE · {pane.address}",
+                title,
+                clean_preview(content),
+                updated_label(float(metadata.get("updated_at", 0))),
+            )
+        )
+    return sorted(entries, key=lambda entry: entry[5], reverse=True)
+
+
 def hydrate_pane(target: str) -> None:
     """Reattach only metadata belonging to this exact pane; print nothing."""
     pane = pane_details(target)
@@ -1044,31 +1428,111 @@ def jump_to_pane(target: str) -> None:
     run_tmux("select-pane", "-t", pane.pane_id)
 
 
-def post_it_wall() -> None:
-    """Search active pane notes, preview them, edit them, or jump to their pane."""
+def move_pane(source_target: str) -> None:
+    """Move a live pane to a chosen tmux window without restarting its process."""
+    if not shutil.which("fzf"):
+        raise NoteError("The pane mover needs fzf, but fzf is not installed.")
+    source = pane_details(source_target)
+    window_lines = run_tmux(
+        "list-windows",
+        "-a",
+        "-F",
+        "#{window_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{window_panes}",
+    ).splitlines()
+    lines = ["new\t[ NEW WINDOW ]\tMove this pane into its own window"]
+    for line in window_lines:
+        fields = line.split("\t")
+        if len(fields) != 5 or fields[0] == source.window_id:
+            continue
+        window_id, session_name, window_index, window_name, pane_count = fields
+        lines.append(
+            "\t".join(
+                [
+                    "window",
+                    window_id,
+                    f"{session_name}:{window_index} · {window_name}",
+                    f"{pane_count} pane{'s' if pane_count != '1' else ''}",
+                ]
+            )
+        )
+    result = subprocess.run(
+        [
+            "fzf",
+            "--reverse",
+            "--no-multi",
+            "--delimiter=\t",
+            "--with-nth=3,4",
+            "--prompt=Move pane › ",
+            "--pointer=●",
+            "--marker=●",
+            "--header=enter move · esc keep current pane",
+        ],
+        input="\n".join(lines) + "\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return
+    fields = result.stdout.rstrip("\n").split("\t")
+    if len(fields) < 2:
+        raise NoteError("Could not read the move destination.")
+    if fields[0] == "new":
+        name = source.title or "Codex thread"
+        window_id = run_tmux(
+            "break-pane",
+            "-P",
+            "-F",
+            "#{window_id}",
+            "-t",
+            source.pane_id,
+            "-n",
+            name,
+        )
+        if not window_id.startswith("@"):
+            raise NoteError("tmux did not create a new window for this pane.")
+        run_tmux("select-window", "-t", window_id)
+        run_tmux("select-pane", "-t", source.pane_id)
+        return
+    if fields[0] != "window" or not fields[1].startswith("@"):
+        raise NoteError("Invalid tmux window destination.")
+    destination_window = fields[1]
+    destination_pane = run_tmux(
+        "display-message", "-p", "-t", destination_window, "#{pane_id}"
+    )
+    if not destination_pane.startswith("%"):
+        raise NoteError("Could not resolve the destination window's active pane.")
+    run_tmux(
+        "join-pane",
+        pane_split_flag(source),
+        "-p",
+        "50",
+        "-s",
+        source.pane_id,
+        "-t",
+        destination_pane,
+    )
+    run_tmux("select-window", "-t", destination_window)
+    run_tmux("select-pane", "-t", source.pane_id)
+
+
+def post_it_wall(source_target: str) -> None:
+    """Search live post-its and durable Codex thread bookmarks in one wall."""
     if not shutil.which("fzf"):
         raise NoteError("The post-it wall needs fzf, but fzf is not installed.")
 
     script = str(Path(__file__).resolve())
     while True:
-        entries = active_post_its()
+        entries = thread_wall_entries()
         if not entries:
-            print(f"{AMBER}  NO POST-ITS YET{RESET}\n")
-            print(f"{TEXT}  Close this popup, then press Prefix + m on any pane.{RESET}")
+            print(f"{AMBER}  NO SAVED THREADS OR POST-ITS YET{RESET}\n")
+            print(f"{TEXT}  Name a live Codex pane with Prefix + P, or press Prefix + m to leave a note.{RESET}")
             input(f"\n{DIM}  Press Enter to close.{RESET}")
             return
 
         lines: list[str] = []
-        for pane, note_id, metadata in entries:
-            content = note_path(note_id).read_text(encoding="utf-8")
-            title = pane.title or "untitled pane"
-            location = f"{pane.address} · {title}"
-            updated = updated_label(float(metadata.get("updated_at", 0)))
-            lines.append(
-                "\t".join(
-                    [pane.pane_id, location, clean_preview(content), updated, note_id]
-                )
-            )
+        for kind, identifier, location, title, preview, updated in entries:
+            lines.append("\t".join([kind, identifier, location, title, preview, updated]))
 
         result = subprocess.run(
             [
@@ -1077,14 +1541,14 @@ def post_it_wall() -> None:
                 "--reverse",
                 "--no-multi",
                 "--delimiter=\t",
-                "--with-nth=2,3,4",
-                "--prompt=Post-its › ",
+                "--with-nth=3,4,5,6",
+                "--prompt=Threads › ",
                 "--pointer=●",
                 "--marker=●",
-                "--header=enter jump · ctrl-e edit · esc close",
-                "--expect=enter,ctrl-e",
+                "--header=enter jump/resume · ctrl-e edit live · ctrl-d forget bookmark · esc close",
+                "--expect=enter,ctrl-e,ctrl-d",
                 "--preview",
-                f"{script} preview {{5}}",
+                f"{script} preview-wall {{1}} {{2}}",
                 "--preview-window=down,60%,wrap,border-top",
             ],
             input="\n".join(lines) + "\n",
@@ -1099,9 +1563,42 @@ def post_it_wall() -> None:
             return
         key, selected = output_lines[0], output_lines[1]
         fields = selected.split("\t")
-        if len(fields) < 5:
-            raise NoteError("Could not read the selected post-it.")
-        target = fields[0]
+        if len(fields) < 6:
+            raise NoteError("Could not read the selected wall entry.")
+        kind, identifier = fields[0], fields[1]
+        if key == "ctrl-d":
+            if kind != "thread":
+                run_tmux("display-message", "Only saved Codex bookmarks can be forgotten", check=False)
+                continue
+            confirmation = input(
+                f"Forget local bookmark for {fields[3]!r}? Codex history and notes stay. [y/N] "
+            ).strip().lower()
+            if confirmation in {"y", "yes"}:
+                forget_thread_bookmark(identifier)
+            continue
+        if kind == "thread":
+            live = live_thread_panes(load_thread_index()).get(identifier)
+            if live:
+                if key == "ctrl-e":
+                    edit_note(live.pane_id)
+                    continue
+                jump_to_pane(live.pane_id)
+                return
+            resume_thread(identifier, source_target)
+            return
+        if kind != "note":
+            raise NoteError("Unknown wall entry type.")
+        notes = load_index()
+        metadata = notes.get(identifier)
+        if not metadata:
+            raise NoteError("This post-it no longer exists.")
+        target = next(
+            (pane.pane_id for pane, note_id, _metadata in active_post_its() if note_id == identifier),
+            None,
+        )
+        if not target:
+            run_tmux("display-message", "That post-it pane is no longer open", check=False)
+            continue
         if key == "ctrl-e":
             edit_note(target)
             continue
@@ -1116,11 +1613,12 @@ def show_help() -> None:
     print()
     print(f"{PINK}  Prefix + m{RESET}   {TEXT}Open this pane's post-it ready to edit{RESET}")
     print(f"{PINK}  Prefix + M{RESET}   {TEXT}Same editor; compatibility alias{RESET}")
-    print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search the post-it wall and jump to a pane{RESET}")
+    print(f"{PINK}  Prefix + w{RESET}   {TEXT}Search saved Codex threads and post-its{RESET}")
     print(f"{PINK}  Prefix + C{RESET}   {TEXT}Flag this pane: COOKED, FOCUS, LOW, PARKED…{RESET}")
-    print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename this pane locally{RESET}")
+    print(f"{PINK}  Prefix + P{RESET}   {TEXT}Rename pane and save its live Codex thread{RESET}")
+    print(f"{PINK}  Prefix + v{RESET}   {TEXT}Move this pane to another window or a new one{RESET}")
     print()
-    print(f"{DIM}  In the wall: Enter jumps · Ctrl+E edits · Esc closes.{RESET}")
+    print(f"{DIM}  Wall: Enter jumps/resumes · Ctrl+E edits live · Ctrl+D forgets a bookmark.{RESET}")
     print(f"{DIM}  Editor: Enter newline · Ctrl+S save · Esc/Ctrl+C cancel.{RESET}")
     print(f"{DIM}  Ctrl+arrows move words · Ctrl+W/Ctrl+Delete remove words.{RESET}")
     print(f"{DIM}  Save an empty note to remove it; a recovery copy is kept.{RESET}")
@@ -1134,7 +1632,7 @@ def show_help() -> None:
     print(f"{PINK}  Prefix + ,{RESET}      {TEXT}Rename the current window{RESET}")
     print(f"{PINK}  Prefix + r{RESET}      {TEXT}Reload tmux configuration{RESET}")
     print()
-    print(f"{DIM}  Notes are local files. No hooks, AI calls, or background refreshes.{RESET}")
+    print(f"{DIM}  Notes and saved thread IDs are local. No hooks, AI calls, or background refreshes.{RESET}")
     if sys.stdin.isatty():
         print(f"\n{DIM}  Press any key to close.{RESET}")
         read_key()
@@ -1151,8 +1649,8 @@ def main() -> int:
         open_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     elif action == "edit" and len(sys.argv) in {2, 3}:
         edit_note(sys.argv[2] if len(sys.argv) == 3 else focused_target())
-    elif action == "wall" and len(sys.argv) == 2:
-        post_it_wall()
+    elif action == "wall" and len(sys.argv) in {2, 3}:
+        post_it_wall(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     elif action == "color-picker" and len(sys.argv) in {2, 3}:
         color_picker(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     elif action == "color" and len(sys.argv) == 4:
@@ -1161,10 +1659,14 @@ def main() -> int:
         hydrate_pane(sys.argv[2])
     elif action == "preview" and len(sys.argv) == 3:
         preview_note(sys.argv[2])
+    elif action == "preview-wall" and len(sys.argv) == 4:
+        preview_wall_entry(sys.argv[2], sys.argv[3])
     elif action == "help" and len(sys.argv) == 2:
         show_help()
     elif action == "rename" and len(sys.argv) in {2, 3}:
         rename_pane(sys.argv[2] if len(sys.argv) == 3 else focused_target())
+    elif action == "move-pane" and len(sys.argv) in {2, 3}:
+        move_pane(sys.argv[2] if len(sys.argv) == 3 else focused_target())
     else:
         raise NoteError("Invalid post-it action or pane target.")
     return 0

@@ -24,13 +24,16 @@ you opened; it does not tell Future You the one sentence that gets you moving
 again. If you do not look back, you are lowkey cooked.
 
 Pane Post-its solve that narrow problem. Press one key, leave a short note on
-the focused Codex pane, and keep the note invisible until you need it. Later,
-you can glance at the note or search the wall and go straight back to the
-feature you meant to continue. The note belongs to that pane—not to every pane
-with the same `muzluk` or `codex` title.
+the focused Codex pane, and keep the note invisible until you need it. Name a
+live Codex pane and it also saves that exact local Codex session ID. Later, the
+wall jumps to a live pane or reopens a closed saved thread in a new 50/50 split,
+with its note and color back in place. The note belongs to that pane—not to
+every pane with the same `muzluk` or `codex` title.
 
 No AI naming hook is involved. No transcript is parsed. No background process
-tries to summarize your conversations while you work.
+tries to summarize your conversations while you work. The session ID is read
+only from the filename of Codex's already-open local rollout file when you
+explicitly name a pane.
 
 > This is a small personal terminal QoL project, shared as-is. It is not an
 > official tmux feature or supported product. Use it at your own risk; the
@@ -121,9 +124,10 @@ tmux source-file ~/.tmux.conf
 | --- | --- |
 | `Prefix + m` | Open this pane's post-it directly in edit mode. |
 | `Prefix + M` | The same editor, retained as a compatibility alias. |
-| `Prefix + w` | Open the searchable post-it wall; Enter jumps to that pane. |
+| `Prefix + w` | Search threads and post-its; Enter jumps or resumes a saved Codex thread in a new split. |
 | `Prefix + C` | Paint a strong semantic priority ribbon on this pane. |
-| `Prefix + P` | Open a blank, safe prompt for an explicit visible pane label. |
+| `Prefix + P` | Open a blank, safe pane label prompt and save a live Codex thread with it. |
+| `Prefix + v` | Move this pane into another window or a new window without restarting it. |
 | `Prefix + ?` | Show the key map. |
 
 The built-in editor behaves like a small native terminal text field. It always
@@ -139,6 +143,9 @@ opens in edit mode with the cursor ready:
   saving.
 
 Saving an empty existing note removes it while retaining a local recovery copy.
+
+In the thread wall, Ctrl+E edits a live thread's post-it. Ctrl+D forgets only
+the local saved-thread bookmark; it never deletes Codex history or your note.
 
 ## Pane flags
 
@@ -161,15 +168,18 @@ as `muzluk`. The amber dot means the pane also has a post-it.
 
 ## Privacy and persistence
 
-Notes and colors are stored locally in:
+Notes, colors, and named-thread bookmarks are stored locally in:
 
 ```text
 ~/.local/share/tmux-pane-notes/
 ```
 
-The live tmux pane identity is used while tmux is running. After a tmux restore,
-the note is matched only to its exact session/window/pane coordinate—never by
-pane title—so identical titles cannot leak a post-it into another pane.
+The live tmux pane identity is used while tmux is running. A named live Codex
+pane additionally gets its exact UUID as a durable local key, so its note and
+color follow it into a later `codex resume` split. Other panes still use exact
+session/window/pane coordinates—never pane titles—so identical titles cannot
+leak a post-it into another pane. Thread discovery happens only when you name a
+pane or open the wall: no hooks, polling, or background process.
 
 ## Uninstall
 

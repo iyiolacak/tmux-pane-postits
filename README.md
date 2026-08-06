@@ -58,8 +58,45 @@ The selected state becomes a high-contrast ribbon directly on the pane border:
 
 Requirements: tmux 3.3+, Python 3, and `fzf` for the wall and color picker.
 
+### Let a coding agent install it
+
+If you do not want to run a repository shell script, copy this prompt into
+Codex or another local coding agent. It tells the agent to inspect the source,
+preserve your tmux setup, install only the two required files, and validate the
+focused-pane behavior.
+
+```text
+Install tmux Pane Post-its from:
+https://github.com/iyiolacak/tmux-pane-postits
+
+Do not execute install.sh. Inspect README.md, LICENSE,
+bin/tmux-pane-postits, and tmux/tmux-pane-postits.conf first.
+
+Check tmux 3.3+, Python 3, and fzf. Ask before installing a missing dependency.
+Inspect my existing tmux configuration and preserve my prefix, unrelated
+settings, and sessions. Warn me before resolving any keybinding or
+pane-border-format conflict.
+
+Install bin/tmux-pane-postits as ~/.local/bin/tmux-pane-postits with mode 755.
+Install tmux/tmux-pane-postits.conf under my XDG tmux config directory with
+mode 644. Back up ~/.tmux.conf, then add one non-duplicated source-file line for
+the installed config after my other pane-border configuration. Reload the
+running tmux server without restarting or killing any sessions.
+
+Validate Python syntax, tmux config loading, all six bindings, pane-private
+notes, and Prefix+P overriding a shell title such as "muzluk". Do not add hooks,
+background processes, services, telemetry, transcript parsing, or AI calls. Do
+not print or delete existing notes. Report every changed file, backup,
+conflict, validation result, and the extension shortcuts only.
+```
+
+The expanded, stricter version is in
+[AGENT_INSTALL_PROMPT.md](AGENT_INSTALL_PROMPT.md).
+
+### Install with the included script
+
 ```sh
-git clone https://github.com/YOUR-USER/tmux-pane-postits.git
+git clone https://github.com/iyiolacak/tmux-pane-postits.git
 cd tmux-pane-postits
 ./install.sh
 ```
